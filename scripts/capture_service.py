@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -52,20 +54,37 @@ def capture_metadata(path: Path, overrides: dict, parsed: dict) -> dict:
     return {**sanitize_metadata(raw), "capture_identity": content_hash(_legacy_capture_key(raw))}
 
 
+# Compact Codex logs can contain gigabytes of duplicated tool output and
+# compaction snapshots. Only skip known non-message envelopes; unfamiliar
+# layouts, including reordered fields and Claude records, use the JSON parser.
+_CODEX_NON_MESSAGE = re.compile(
+    rb'^\{"timestamp":"[^"\\]{1,64}",(?:"ordinal":[0-9]+,)?'
+    rb'"type":"(?:event_msg"|compacted"|token_usage_record"|world_state"|'
+    rb'response_item","payload":\{"type":"(?:reasoning|(?:custom_tool|function)_call(?:_output)?)")'
+)
+
+
+def _transcript_entries(path: Path) -> Iterator[dict]:
+    with path.open("rb", buffering=1024 * 1024) as stream:
+        for line in stream:
+            if _CODEX_NON_MESSAGE.match(line):
+                continue
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except json.JSONDecodeError:
+                continue  # A writer can still be appending the last JSONL record.
+            if isinstance(entry, dict):
+                yield entry
+
+
 def read_messages(path: Path) -> tuple[list[str], dict]:
     """Read complete text messages once, retaining oversized messages in full."""
     messages: list[str] = []
     metadata: dict = {}
-    raw = path.read_bytes().decode("utf-8")
     if path.suffix not in {".jsonl", ".json"}:
+        raw = path.read_bytes().decode("utf-8")
         return [raw] if raw.strip() else [], metadata
-    for line in raw.splitlines():
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue  # A writer can still be appending the last JSONL record.
-        if not isinstance(entry, dict):
-            continue
+    for entry in _transcript_entries(path):
         payload = entry.get("payload", {})
         if entry.get("type") == "session_meta" and isinstance(payload, dict):
             metadata.update({"session_id": payload.get("id"), "cwd": payload.get("cwd"),

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from capture_service import capture_transcript, spawn_worker
+from capture_service import capture_transcript, read_messages, spawn_worker
 from memory_store import MemoryStore, StoreConflict
 
 
@@ -37,6 +38,40 @@ def test_capture_is_durable_incremental_and_retains_oversize_message(store, tmp_
     transcript(path, [text, "new decision"], claude=claude)
     assert len(capture_transcript(store, path, metadata)) == 1
     assert len(store.jobs()) == len(ids) + 1
+
+
+def test_capture_memory_is_bounded_by_messages_and_one_record(tmp_path):
+    path = tmp_path / "session.jsonl"
+    transcript(path, ["before"])
+    event = {
+        "timestamp": "2026-12-12T00:00:00Z",
+        "ordinal": 10,
+        "type": "event_msg",
+        "payload": {"type": "item_completed", "text": "x" * 32768},
+    }
+    encoded = json.dumps(event, separators=(",", ":")) + "\n"
+    with path.open("a") as out:
+        for _ in range(256):
+            out.write(encoded)
+        out.write('{"type":"turn_context","payload":{"model":"current"}}\n')
+        out.write('{"type":"response_item","payload":{"role":"assistant",'
+                  '"content":"after","type":"message"}}\n')
+        out.write('{"type":"response_item","payload":')
+
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        messages, metadata = read_messages(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert messages == ["**User:** before\n\n", "**Assistant:** after\n\n"]
+    assert metadata["session_id"] == "session-one"
+    assert metadata["model"] == "current"
+    if not tracing:  # An external tracer's peak includes unrelated allocations.
+        assert peak < path.stat().st_size
 
 
 def test_failed_spawn_retains_queued_capture_and_checkpoint(store, tmp_path, monkeypatch):
@@ -113,7 +148,6 @@ def test_redacted_metadata_does_not_merge_distinct_capture_scopes(store, tmp_pat
 
 @pytest.mark.parametrize("append", [False, True])
 def test_legacy_checkpoint_is_rekeyed_without_recapturing_history(store, tmp_path, append):
-    from capture_service import read_messages
     from memory_store import content_hash
 
     path = tmp_path / "session.jsonl"
