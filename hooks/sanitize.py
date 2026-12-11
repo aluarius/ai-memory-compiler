@@ -22,8 +22,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Basic credentials are a separate token after the scheme, including in
     # Proxy-Authorization headers. Never consume a following diagnostic line.
     (re.compile(r"(Authorization:[ \t]*)(?:Basic[ \t]+)?\S+", re.IGNORECASE), r"\1[REDACTED]"),
-    # Passwords in URLs (user:pass@host)
-    (re.compile(r"://([^:]+):([^@]{3,})@"), r"://\1:[REDACTED]@"),
+    # Stay within the URL authority; later text can contain unrelated @mentions.
+    (re.compile(r"://([^\s:/?#@]*):[^\s/?#@]+@"), r"://\1:[REDACTED]@"),
     # Password fields in configs/env
     (re.compile(r"(password|passwd|pwd|pass)\s*[=:]\s*\S+", re.IGNORECASE), r"\1=[REDACTED]"),
     # Private keys (PEM blocks)

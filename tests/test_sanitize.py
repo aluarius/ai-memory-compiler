@@ -5,6 +5,21 @@ import pytest
 from sanitize import sanitize
 
 
+def test_url_redaction_cannot_consume_other_messages_or_path_text() -> None:
+    text = ("See https://example.test:8443/path:section for details.\n\n"
+            "**Assistant:** Keep the decision about @scope/package.\n"
+            "https://example.test/docs/a:b@c")
+
+    assert sanitize(text) == text
+
+
+@pytest.mark.parametrize("credentials", ["user:x", "user:p%40ss:word", ":password"])
+def test_url_redaction_keeps_host_and_path(credentials: str) -> None:
+    assert sanitize(f"postgresql://{credentials}@db.example/db") == (
+        f"postgresql://{credentials.split(':')[0]}:[REDACTED]@db.example/db"
+    )
+
+
 def test_sanitize_redacts_bearer_and_env_secrets() -> None:
     text = """
 Authorization: Bearer sk-secret-token-value-1234567890
