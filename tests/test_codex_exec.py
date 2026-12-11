@@ -323,6 +323,20 @@ def test_process_group_signal_never_hides_permanent_permission_denial(monkeypatc
     assert len(calls) == (2 if platform == "darwin" else 1)
 
 
+def test_diagnostic_redacts_opaque_values_before_truncation(tmp_path):
+    stderr = tmp_path / "stderr.log"
+    opaque = "Aa9-z_1+" * 350
+    stderr.write_text(f"ERROR lookup {opaque}: error sending request\n"
+                      f"ERROR network failed: https://example.test/?pageToken={opaque}&limit=1\n")
+
+    diagnostic = codex_exec._error_diagnostic(stderr, "ordinary request")
+
+    assert "Aa9-z_1+" not in diagnostic
+    assert "error sending request" in diagnostic
+    assert "network failed" in diagnostic
+    assert len(diagnostic) <= codex_exec.DIAGNOSTIC_LIMIT
+
+
 def test_diagnostics_redact_runtime_credentials_not_present_in_prompt(tmp_path):
     stderr = tmp_path / "stderr.log"
     stderr.write_text(

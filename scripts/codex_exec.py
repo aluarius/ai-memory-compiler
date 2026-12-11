@@ -178,6 +178,9 @@ def _error_diagnostic(stderr_path: Path, prompt: str) -> str:
         if re.search(r"\b(?:error|fatal)\b", line, flags=re.IGNORECASE)
     ]
     diagnostic = sanitize("\n".join(lines)) or "no safe error diagnostic available"
+    # Opaque request identifiers and URL-safe tokens can otherwise be cut
+    # mid-value, leaving a fragment without its label in persistent logs.
+    diagnostic = re.sub(r"[A-Za-z0-9_+/-]{64,}={0,2}", "[REDACTED_BLOB]", diagnostic)
     return diagnostic[-DIAGNOSTIC_LIMIT:]
 
 
