@@ -343,6 +343,45 @@ def test_unlocked_hook_still_captures_complete_valid_transcript(tmp_path, monkey
     assert not (tmp_path / "reports/capture-spool/failures").exists()
 
 
+@pytest.mark.parametrize("name", ["codex-stop", "pre-compact", "session-end"])
+def test_published_store_uses_checkpoint_while_migration_gate_is_busy(tmp_path, monkeypatch, name):
+    import capture_service
+
+    store = MemoryStore(tmp_path)
+    store.initialize()
+    module = load_hook(name, tmp_path, monkeypatch)
+    path = tmp_path / "session.jsonl"
+    transcript(path, codex=name == "codex-stop")
+    payload = json.dumps({"transcript_path": str(path), "session_id": "s1"})
+    monkeypatch.setattr(capture_service, "spawn_worker", lambda store, ids: True)
+    monkeypatch.setattr(capture_spool, "spawn_spool_importer", lambda root: True)
+
+    def capture():
+        monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+        assert module.main() in (None, 0)
+
+    capture()
+    original = {job["id"] for job in store.jobs()}
+    assert len(original) > 1
+    message = {"role": "assistant", "content": "New decision"}
+    if name == "codex-stop":
+        row = {"type": "response_item", "payload": {"type": "message", **message}}
+    else:
+        row = {"message": message}
+    with path.open("a") as out:
+        out.write(json.dumps(row) + "\n")
+
+    with file_lock(tmp_path / "scripts/.locks/migration.lock"):
+        capture()
+    assert not list((tmp_path / "reports/capture-spool").glob("*.json"))
+    new = [job for job in store.jobs() if job["id"] not in original]
+    assert len(new) == 1
+    assert new[0]["context"] == "**Assistant:** New decision\n\n"
+    assert new[0]["metadata"]["after_message_count"] == 1
+    capture()
+    assert len(store.jobs()) == len(original) + 1
+
+
 def test_codex_hook_without_transcript_field_retains_legacy_discovery(tmp_path, monkeypatch):
     import capture_service
 

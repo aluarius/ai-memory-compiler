@@ -228,7 +228,7 @@ def _spool_hook(root: Path, raw: str, *, agent: str, source: str) -> int:
 
 
 def guard_capture_hook(root: Callable[[], Path], *, agent: str, source: str) -> Callable:
-    """Use the immediate hook path if unlocked; spool without waiting otherwise."""
+    """Keep legacy writes gated and use incremental capture after SQLite publication."""
     def decorate(function: Callable) -> Callable:
         @wraps(function)
         def guarded(*args: Any, **kwargs: Any) -> Any:
@@ -236,9 +236,13 @@ def guard_capture_hook(root: Callable[[], Path], *, agent: str, source: str) -> 
             try:
                 try:
                     with try_file_lock(current / "scripts/.locks/migration.lock") as acquired:
-                        if acquired:
-                            return function(*args, **kwargs)
-                    return _spool_hook(current, sys.stdin.read(), agent=agent, source=source)
+                        if not MemoryStore.is_initialized(current):
+                            if acquired:
+                                return function(*args, **kwargs)
+                            return _spool_hook(current, sys.stdin.read(), agent=agent, source=source)
+                    # Publication is atomic. SQLite serializes checkpoint updates,
+                    # so concurrent hooks can read their transcripts independently.
+                    return function(*args, **kwargs)
                 except (OSError, ValueError, sqlite3.Error, StoreConflict) as exc:
                     # A failed normal hook needs the same durable visibility as
                     # cutover spooling, even when SQLite itself is unavailable.

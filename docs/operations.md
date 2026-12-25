@@ -95,9 +95,11 @@ upgrade atomically on their next capture. Existing jobs and source history are
 not retroactively rewritten by this code update.
 Pending jobs older than one hour also produce an attention status, so a failed
 spawn cannot remain invisible indefinitely.
-During cutover, a contended migration lock never makes a synchronous hook wait
-past its deadline: it persists sanitized text to `reports/capture-spool/` and
-detaches the waiting importer. Imported spool files remain under `imported/`.
+Before SQLite publication, a hook that finds the migration lock busy saves
+sanitized text in `reports/capture-spool/` and detaches the waiting importer.
+Imported files remain under `imported/`. Once SQLite is initialized, hooks
+use the normal incremental capture path even when the migration lock is busy.
+They read transcripts outside the gate and commit jobs and checkpoints together.
 Unimported spools and capture failure records appear in health output.
 
 Normal hooks also retain a failure marker in `reports/capture-spool/failures/`
