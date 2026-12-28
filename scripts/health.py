@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import lint
+from codex_exec import CodexExecutableError, resolve_codex_executable
 from config import (
     DAILY_ARCHIVE_DIR,
     DAILY_DIR,
@@ -74,6 +75,7 @@ class HealthReport:
     operational_jobs: list[dict[str, Any]] = field(default_factory=list)
     export_drift: list[str] = field(default_factory=list)
     capture_spool_files: list[str] = field(default_factory=list)
+    runtime_errors: list[str] = field(default_factory=list)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -216,6 +218,17 @@ def _issue_counts(issues: list[dict[str, Any]]) -> IssueCounts:
     )
 
 
+def _runtime_errors(config: dict[str, Any]) -> list[str]:
+    """Check executable discovery only. Never invoke a model from health."""
+    tasks = ("flush", "compile", "lint", "consolidate")
+    if any(config.get(f"{task}_runtime") == "codex" for task in tasks):
+        try:
+            resolve_codex_executable()
+        except (CodexExecutableError, OSError, ValueError):
+            return [CodexExecutableError.hint]
+    return []
+
+
 def _overall_status(
     *,
     issue_counts: IssueCounts,
@@ -225,6 +238,7 @@ def _overall_status(
     uncompiled_count: int,
     stale_count: int,
     compile_status: str,
+    runtime_failed: bool = False,
 ) -> str:
     if issue_counts.errors > 0:
         return "unhealthy"
@@ -233,7 +247,7 @@ def _overall_status(
     if permanent_failed_count:
         # Exceeded retry limits — these never resolve without manual triage.
         return "attention"
-    if compile_status == "failed":
+    if runtime_failed or compile_status == "failed":
         return "attention"
     return "ok"
 
@@ -255,6 +269,8 @@ def collect_health() -> HealthReport:
     last_compile = _last_compile_status(_tail_lines(COMPILE_LOG_FILE))
     last_lint = state.get("last_lint")
 
+    config = load_runtime_config()
+    runtime_errors = _runtime_errors(config)
     status = _overall_status(
         issue_counts=issue_counts,
         failed_flush_count=len(failed_flushes),
@@ -263,6 +279,7 @@ def collect_health() -> HealthReport:
         uncompiled_count=sum(name != f"{today_iso()}.md" for name in uncompiled),
         stale_count=sum(name != f"{today_iso()}.md" for name in stale),
         compile_status=last_compile.status,
+        runtime_failed=bool(runtime_errors),
     )
 
     return HealthReport(
@@ -280,7 +297,8 @@ def collect_health() -> HealthReport:
         last_flush_line=_last_flush_line(_tail_lines(FLUSH_LOG_FILE, limit=50)),
         last_lint=last_lint if isinstance(last_lint, str) else None,
         total_cost=float(state.get("total_cost") or 0.0),
-        runtime_config=load_runtime_config(),
+        runtime_config=config,
+        runtime_errors=runtime_errors,
     )
 
 
@@ -363,12 +381,14 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
         last_compile = PipelineLogStatus(str(compile_data.get("status", "unknown")), compile_data.get("detail"))
     else:
         last_compile = PipelineLogStatus("unknown", None)
+    config = load_runtime_config()
+    runtime_errors = _runtime_errors(config)
     status = _overall_status(
         issue_counts=counts, failed_flush_count=len(operational), permanent_failed_count=0,
         pending_flush_count=len(drift) + len(spool_files),
         uncompiled_count=sum(name != f"{today_iso()}.md" for name in uncompiled),
         stale_count=sum(name != f"{today_iso()}.md" for name in stale),
-        compile_status=last_compile.status,
+        compile_status=last_compile.status, runtime_failed=bool(runtime_errors),
     )
     return HealthReport(
         status=status, issue_counts=counts,
@@ -379,7 +399,8 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
         failed_flush_contexts=[], permanent_failed_contexts=[], pending_flush_contexts=[],
         last_compile=last_compile, last_flush_line=None,
         last_lint=pipeline.get("last_lint"), total_cost=float(pipeline.get("total_cost") or 0),
-        runtime_config=load_runtime_config(), backend="sqlite", database_errors=database_errors,
+        runtime_config=config, runtime_errors=runtime_errors,
+        backend="sqlite", database_errors=database_errors,
         job_counts=job_counts, operational_jobs=operational_jobs, export_drift=drift,
         capture_spool_files=spool_files,
     )
@@ -434,6 +455,7 @@ def format_report(report: HealthReport, *, max_items: int = 8) -> str:
         f"- lint: {runtimes.get('lint_runtime', 'unknown')}",
     ]
 
+    lines.extend(_format_list(report.runtime_errors, max_items=max_items))
     if report.backend == "sqlite":
         lines.extend(["", "Canonical storage", f"- Database integrity: {'failed' if report.database_errors else 'ok'}"])
         lines.extend(_format_list(report.database_errors, max_items=max_items))

@@ -27,6 +27,12 @@ TERMINATION_GRACE_SECONDS = 1.0
 CAFFEINATE = Path("/usr/bin/caffeinate")
 
 
+class CodexExecutableError(RuntimeError):
+    """CLI discovery failed before any request could be sent."""
+
+    hint = "Codex CLI unavailable. Check codex_bin, MEMORY_CODEX_BIN and PATH."
+
+
 def _wait_with_deadline(process: subprocess.Popen[str], timeout: float) -> None:
     """Bound both elapsed awake time and wall time, including suspend/resume.
 
@@ -96,14 +102,17 @@ def resolve_codex_executable(executable: str | Path | None = None) -> str:
     if configured is None:
         configured = os.environ.get("MEMORY_CODEX_BIN")
     if configured is not None:
-        configured_path = Path(configured).expanduser().resolve()
+        try:
+            configured_path = Path(configured).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CodexExecutableError("Cannot resolve configured Codex executable") from exc
         if configured_path.is_file() and os.access(configured_path, os.X_OK):
             return str(configured_path)
-        raise RuntimeError(f"Configured Codex executable is not runnable: {configured_path}")
+        raise CodexExecutableError(f"Configured Codex executable is not runnable: {configured_path}")
 
     executable = shutil.which("codex")
     if executable is None:
-        raise RuntimeError("Codex CLI not found in PATH; set MEMORY_CODEX_BIN for services")
+        raise CodexExecutableError("Codex CLI not found in PATH; set MEMORY_CODEX_BIN for services")
     return executable
 
 

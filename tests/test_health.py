@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import health
+import runtime_config
 from memory_export import export_memory
 from memory_store import MemoryStore
 
@@ -192,6 +193,32 @@ def _canonical_health(monkeypatch, tmp_path: Path) -> MemoryStore:
     monkeypatch.setattr(health, "KNOWLEDGE_DIR", tmp_path / "knowledge")
     monkeypatch.setattr(health, "load_runtime_config", lambda: {})
     return store
+
+
+def test_health_checks_active_codex_before_jobs_arrive(monkeypatch, tmp_path: Path) -> None:
+    store = _canonical_health(monkeypatch, tmp_path)
+    export_memory(store)
+    config = tmp_path / "runtime-config.json"
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", config)
+    monkeypatch.setattr(health, "load_runtime_config", runtime_config.load_runtime_config)
+    binary = tmp_path / "private-missing-cli"
+    config.write_text(json.dumps({"compile_runtime": "codex", "codex_bin": str(binary)}))
+
+    report = health.collect_health()
+    assert report.status == "attention"
+    assert health.exit_code(report, strict=True) == 1
+    assert report.issue_counts.errors == 0
+    assert "Codex CLI" in health.format_report(report)
+    assert "codex_bin" in report.runtime_errors[0]
+    assert str(binary) not in health.format_report(report)
+
+    binary.touch(mode=0o700)
+    assert health.collect_health().status == "ok"
+
+    config.write_text(json.dumps({"flush_runtime": "codex", "codex_bin": "~missing-codex-test-user/bin/codex"}))
+    assert health.collect_health().runtime_errors == report.runtime_errors
+    config.write_text(json.dumps({"codex_bin": "unused"}))
+    assert health.collect_health().runtime_errors == []
 
 
 def test_canonical_health_uses_database_and_accepts_today_backlog(monkeypatch, tmp_path: Path) -> None:

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
 import flush_service
+import model_runtime
+import runtime_config
 from memory_export import ExportConflict
 from memory_store import MemoryStore, StoreConflict
 from model_runtime import ModelResult
@@ -125,6 +128,22 @@ def test_export_failure_never_reexecutes_completed_model(store, monkeypatch) -> 
     assert flush_service.process_jobs(store, job_id=job_id) == 0
     assert len(calls) == 1
     assert (store.root / "daily/2026-08-30.md").exists()
+
+
+def test_missing_codex_retains_safe_repair_hint(store, monkeypatch, tmp_path: Path) -> None:
+    config = tmp_path / "runtime-config.json"
+    missing = tmp_path / "private-missing-cli"
+    config.write_text(json.dumps({"flush_runtime": "codex", "codex_bin": str(missing)}))
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", config)
+    monkeypatch.setattr(flush_service, "call_readonly_model", model_runtime.call_readonly_model)
+    job_id = enqueue(store)
+    assert flush_service.process_jobs(store, job_id=job_id) == 1
+    job, = store.jobs()
+    assert job["status"] == "failed"
+    error = job["last_error"]
+    assert "Codex CLI" in error and "codex_bin" in error
+    assert str(missing) not in error and job["context"] not in error
+    assert store.get_state("flush_worker")["last_error"] == error
 
 
 def test_provider_failure_stops_batch_and_cools_down_other_workers(store, monkeypatch) -> None:

@@ -43,6 +43,12 @@ provide fallbacks. Point to the actual CLI, not a desktop wrapper. This matters
 for hooks, NVM installations and launchd, which may inherit a different PATH.
 `MEMORY_CODEX_MODEL` overrides `codex_model`.
 
+When a task uses Codex, `scripts/health.py --strict` checks the CLI path and
+executable permissions without starting the CLI. After a Node or Codex upgrade,
+check `runtime_errors` in the JSON report and update a stale project pin before
+retrying queued jobs. Run the check in the worker's environment if it relies on
+`MEMORY_CODEX_BIN` or `PATH`.
+
 With a recent CLI that supports `--ignore-user-config`, the project can set
 `"codex_isolate_config": true` to exclude interactive MCP/plugin configuration
 and execution rules from background calls while retaining the CLI's credentials.

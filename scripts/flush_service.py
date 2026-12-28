@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from codex_exec import CodexExecutableError
 from compiler_service import pending_sources
 from locking import file_lock
 from memory_export import export_memory
@@ -189,6 +190,8 @@ def process_jobs(
             failure_detail: str | None = None
             try:
                 result = asyncio.run(_extract(job["context"]))
+            except CodexExecutableError:
+                failure_detail = CodexExecutableError.hint
             except Exception as exc:
                 # Retain only the model failure category, never request text.
                 failure_detail = f"Flush model call failed ({type(exc).__name__})"
