@@ -110,14 +110,27 @@ Unimported spools and capture failure records appear in health output.
 
 Normal hooks also retain a failure marker in `reports/capture-spool/failures/`
 when an explicit transcript is missing or capture raises an I/O, validation,
-database or checkpoint-conflict error. The hook returns nonzero and records only
-the error category, hook source and timestamp, not raw input or exception text.
-Codex scans for a legacy transcript only when the payload omits `transcript_path`;
-an unavailable explicit path must never select another session.
+database or checkpoint-conflict error. A failed hook returns nonzero. Markers
+include time, hook source, stage (parse, gate, capture, spool or importer),
+error category, code location when available, and the transcript field state.
+They never include the payload, exception text or raw identifiers. An explicit
+Codex null transcript is a valid no-op. Only an absent field permits the legacy
+session lookup.
 
-Correlate a marker with the originating session and hook time, then locate and
-import the original transcript. If the file is unavailable, record that recovery
-remains unresolved; a marker contains no conversation text to recover.
+Run `uv run python scripts/health.py --json` and inspect `capture_failures`.
+Each `refs` entry is the SHA-256 of the exact UTF-8 session ID, turn ID or
+transcript path supplied by the hook. Empty, invalid and unavailable fields
+have no reference. Compare the same field locally using `content_hash`.
+These stable fingerprints are private operational data. A relative or redacted
+path can differ from the original string.
+
+With an available database, `session_job_count` counts jobs for the same
+agent and session. `turn_jobs` additionally requires an identical turn ID.
+Missing keys mean the comparison was unavailable. A match is a lead only.
+Verify the transcript ranges, job status and daily entries before importing
+a missing range. The marker contains no text for replay. Old or damaged
+markers stay visible even without references. If the file is unavailable,
+record the limits of the investigation.
 After verifying recovery, preserve the reviewed marker under a `resolved/`
 subdirectory of `failures/`. Health checks the unresolved top-level markers;
 successful later captures do not automatically remove earlier failure evidence.

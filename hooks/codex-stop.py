@@ -327,9 +327,8 @@ def _transcript_mtime_ns(transcript: Path) -> int:
         return 0
 
 
-@guard_capture_hook(lambda: ROOT, agent="codex", source="hook:stop")
-def main() -> None:
-    hook_input = parse_hook_input(sys.stdin.read())
+@guard_capture_hook(lambda: ROOT, agent="codex", source="hook:stop", parser=parse_hook_input)
+def main(hook_input: dict) -> None:
 
     if should_skip_stop_event(hook_input):
         return

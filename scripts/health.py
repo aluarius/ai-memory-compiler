@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import lint
+from capture_diagnostics import capture_failures
 from codex_exec import CodexExecutableError, resolve_codex_executable
 from config import (
     DAILY_ARCHIVE_DIR,
@@ -75,6 +76,7 @@ class HealthReport:
     operational_jobs: list[dict[str, Any]] = field(default_factory=list)
     export_drift: list[str] = field(default_factory=list)
     capture_spool_files: list[str] = field(default_factory=list)
+    capture_failures: list[dict[str, Any]] = field(default_factory=list)
     runtime_errors: list[str] = field(default_factory=list)
 
 
@@ -374,8 +376,9 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
     operational_jobs = [{key: job[key] for key in ("id", "kind", "status", "attempts", "last_error", "lease_until", "next_attempt")} for job in operational]
     drift = _export_drift(store.root, snapshot) if snapshot is not None else []
     spool_directory = store.root / "reports/capture-spool"
-    spool_files = sorted(str(path.relative_to(store.root)) for path in
-                         [*spool_directory.glob("*.json"), *(spool_directory / "failures").glob("*.json")])
+    failures = sorted((spool_directory / "failures").glob("*.json"))
+    spool_files = sorted(str(path.relative_to(store.root))
+                         for path in [*spool_directory.glob("*.json"), *failures])
     compile_data = pipeline.get("last_compile", {})
     if isinstance(compile_data, dict):
         last_compile = PipelineLogStatus(str(compile_data.get("status", "unknown")), compile_data.get("detail"))
@@ -403,6 +406,7 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
         backend="sqlite", database_errors=database_errors,
         job_counts=job_counts, operational_jobs=operational_jobs, export_drift=drift,
         capture_spool_files=spool_files,
+        capture_failures=capture_failures(store, failures, database_ok=not database_errors),
     )
 
 
@@ -413,6 +417,18 @@ def _format_list(items: list[str], *, max_items: int) -> list[str]:
     if remaining > 0:
         lines.append(f"  - ... and {remaining} more")
     return lines
+
+
+def _format_failure(failure: dict[str, Any]) -> str:
+    fields = [failure["file"], failure.get("created", "undated"), failure["source"],
+              failure["stage"], failure["reason"],
+              "path=" + failure["transcript_state"]]
+    if "session_job_count" in failure:
+        fields.append(f"session jobs={failure['session_job_count']}")
+    if "turn_jobs" in failure:
+        matches = [f"{job['id']} ({job['status']})" for job in failure["turn_jobs"]]
+        fields.append("turn jobs=" + (", ".join(matches) or "none"))
+    return " | ".join(fields)
 
 
 def format_report(report: HealthReport, *, max_items: int = 8) -> str:
@@ -463,7 +479,11 @@ def format_report(report: HealthReport, *, max_items: int = 8) -> str:
         lines.extend(_format_list(report.export_drift, max_items=max_items))
         if report.capture_spool_files:
             lines.append(f"- Capture spool attention: {len(report.capture_spool_files)}")
-            lines.extend(_format_list(report.capture_spool_files, max_items=max_items))
+            summaries = {f["file"]: _format_failure(f) for f in report.capture_failures}
+            lines.extend(_format_list(
+                [summaries.get(name, name) for name in report.capture_spool_files],
+                max_items=max_items,
+            ))
         lines.extend(_format_list([
             f"{job['id']}: {job['status']}, attempts={job['attempts']}, error={job['last_error'] or 'none'}"
             for job in report.operational_jobs
@@ -489,7 +509,11 @@ def format_report(report: HealthReport, *, max_items: int = 8) -> str:
     if report.operational_jobs:
         lines.append("- Run: uv run python scripts/flush.py --drain; review quarantined jobs manually.")
     if report.capture_spool_files:
-        lines.append("- Run: uv run python scripts/capture_spool.py --no-flush; review capture-spool/failures against original transcripts.")
+        if len(report.capture_spool_files) > len(report.capture_failures):
+            lines.append("- Run: uv run python scripts/capture_spool.py --no-flush")
+        if report.capture_failures:
+            lines.append("- Check capture_failures in health --json against original transcripts "
+                         "and job ranges before retrying or archiving.")
     if report.export_drift:
         lines.append("- Run: uv run python scripts/memory_export.py; review externally modified files before forcing export.")
     if report.issue_counts.errors:

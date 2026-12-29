@@ -44,14 +44,13 @@ MAX_CONTEXT_CHARS = 15_000
 MIN_TURNS_TO_FLUSH = 5
 
 
-@guard_capture_hook(lambda: ROOT, agent="claude_code", source="pre-compact")
-def main() -> None:
-    hook_input = parse_hook_payload(sys.stdin.read())
+@guard_capture_hook(lambda: ROOT, agent="claude_code", source="pre-compact", parser=parse_hook_payload)
+def main(hook_input: dict) -> None:
 
     session_id = hook_input.get("session_id", "unknown")
     transcript_path_str = hook_input.get("transcript_path", "")
 
-    logging.info("PreCompact fired: session=%s", session_id)
+    logging.info("PreCompact fired")
 
     transcript_path = require_transcript_path(transcript_path_str)
 

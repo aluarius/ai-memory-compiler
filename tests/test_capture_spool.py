@@ -453,3 +453,82 @@ def test_codex_schema_null_transcript_skips_capture_without_fallback(
     assert store.get_state("capture_checkpoints", {}) == {}
     assert not list((tmp_path / "reports/capture-spool").glob("*.json"))
     assert not (tmp_path / "reports/capture-spool/failures").exists()
+
+
+@pytest.mark.parametrize("name", ["codex-stop", "pre-compact", "session-end"])
+def test_failed_capture_is_correlatable_without_raw_identifiers(tmp_path, monkeypatch, name):
+    from memory_store import content_hash
+
+    module = load_hook(name, tmp_path, monkeypatch)
+    payload = {"session_id": "private-session", "turn_id": "private-turn",
+               "transcript_path": str(tmp_path / "private-path"), "content": "private-input"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert module.main() == 1
+    marker, = (tmp_path / "reports/capture-spool/failures").glob("*.json")
+    raw = marker.read_text()
+    assert "private-" not in raw
+    event = json.loads(raw)
+    assert event["stage"] == "capture"
+    assert event["transcript_state"] == "provided"
+    assert event["refs"] == {
+        key: content_hash(payload[key]) for key in ("session_id", "turn_id", "transcript_path")
+    }
+    assert event["error_location"]["function"] == "require_transcript_path"
+
+
+@pytest.mark.parametrize("value,state", [
+    (None, "null"), (False, "invalid_type"), ("  ", "blank"), ("\ud800", "invalid_text"),
+])
+def test_bad_path_diagnostics_do_not_mask_original_failure(tmp_path, monkeypatch, value, state):
+    module = load_hook("session-end", tmp_path, monkeypatch)
+    payload = {"transcript_path": value, "session_id": ["private-input"], "turn_id": "\ud800"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert module.main() == 1
+    marker, = (tmp_path / "reports/capture-spool/failures").glob("*.json")
+    event = json.loads(marker.read_text())
+    assert event["transcript_state"] == state
+    assert event["refs"] == {}
+
+
+def test_spool_and_normal_failure_share_refs_and_keep_parse_errors_separate(tmp_path, monkeypatch):
+    module = load_hook("codex-stop", tmp_path, monkeypatch)
+    payload = json.dumps({"session_id": "private-id", "transcript_path": str(tmp_path / "missing")})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    assert module.main() == 1
+    assert capture_spool._spool_hook(tmp_path, payload, agent="codex", source="hook:stop") == 1
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"session_id":"private-id"'))
+    assert module.main() == 1
+    failures = tmp_path / "reports/capture-spool/failures"
+    events = {e["stage"]: e for p in failures.glob("*.json") if (e := json.loads(p.read_text()))}
+    assert events["capture"]["refs"] == events["spool"]["refs"]
+    assert events["spool"]["error_type"] == "FileNotFoundError"
+    assert events["parse"]["refs"] == {}
+    assert events["parse"]["transcript_state"] == "unknown"
+    assert "private-id" not in json.dumps(events)
+
+
+def test_codex_spool_null_transcript_remains_a_noop(tmp_path):
+    raw = json.dumps({"transcript_path": None, "session_id": "ephemeral"})
+    assert capture_spool._spool_hook(tmp_path, raw, agent="codex", source="hook:stop") == 0
+    assert not (tmp_path / "reports/capture-spool").exists()
+
+
+def test_database_failure_before_capture_keeps_hook_refs(tmp_path, monkeypatch):
+    from memory_store import content_hash
+
+    module = load_hook("codex-stop", tmp_path, monkeypatch)
+    payload = {"session_id": "private-session", "turn_id": "private-turn",
+               "transcript_path": "/private-file"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    def unavailable(*args):
+        raise sqlite3.OperationalError("private-database-path")
+
+    monkeypatch.setattr(MemoryStore, "is_initialized", unavailable)
+    assert module.main() == 1
+    marker, = (tmp_path / "reports/capture-spool/failures").glob("*.json")
+    assert "private-" not in marker.read_text()
+    event = json.loads(marker.read_text())
+    assert event["stage"] == "gate"
+    assert event["error_type"] == "OperationalError"
+    assert event["refs"]["turn_id"] == content_hash(payload["turn_id"])

@@ -18,6 +18,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from capture_diagnostics import failure_context
 from capture_service import (
     MAX_JOB_CHARS, PROVENANCE_KEYS, read_messages, sanitize, sanitize_metadata, spawn_worker,
 )
@@ -54,7 +55,10 @@ def require_transcript_path(value: object) -> Path:
     """Reject unavailable explicit sources without substituting another session."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Missing transcript path")
-    path = Path(value).expanduser()
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError:
+        raise ValueError("Transcript home directory cannot be resolved") from None
     if not path.is_file():
         raise FileNotFoundError("Transcript is not an available file")
     return path
@@ -157,14 +161,17 @@ def persist_spooled_context(root: Path, context: str, metadata: dict[str, Any]) 
 
 def _failure_event(
     root: Path, reason: str, *, agent: str, source: str,
-    error: BaseException | None = None,
+    stage: str, payload: dict | None = None, error: BaseException | None = None,
 ) -> None:
     """Record a category and code location without input, exception text or locals."""
     path = root / "reports/capture-spool/failures" / f"{uuid.uuid4()}.json"
     event: dict[str, Any] = {
         "kind": "capture_spool_failed", "reason": reason,
         "agent": agent, "source": source, "created": timestamp(),
+        "stage": stage, **failure_context(payload),
     }
+    if error is not None:
+        event["error_type"] = type(error).__name__
     frame = error.__traceback__ if error is not None else None
     if frame is not None:
         while frame.tb_next is not None:
@@ -195,22 +202,24 @@ def spawn_spool_importer(root: Path) -> bool:
     return True
 
 
-def _spool_hook(root: Path, raw: str, *, agent: str, source: str) -> int:
+def _spool_hook(root: Path, raw: str | dict, *, agent: str, source: str) -> int:
     try:
-        payload = parse_hook_payload(raw)
-    except ValueError:
-        _failure_event(root, "invalid_hook_payload", agent=agent, source=source)
+        payload = raw if isinstance(raw, dict) else parse_hook_payload(raw)
+    except ValueError as exc:
+        _failure_event(root, "invalid_hook_payload", agent=agent, source=source,
+                       stage="parse", error=exc)
         return 1
     if agent == "codex" and (
         payload.get("stop_hook_active") is True or codex_has_no_transcript(payload)
     ):
         return 0
     transcript_path = payload.get("transcript_path")
-    if not isinstance(transcript_path, str) or not transcript_path:
-        _failure_event(root, "missing_transcript_path", agent=agent, source=source)
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        _failure_event(root, "missing_transcript_path", agent=agent, source=source,
+                       stage="spool", payload=payload)
         return 1
-    transcript = Path(transcript_path).expanduser()
     try:
+        transcript = require_transcript_path(transcript_path)
         messages, parsed = read_messages(transcript)
         metadata = {**_metadata(parsed), **_metadata(payload), "agent": agent, "source": source}
         metadata["provider"] = metadata.get("provider") or ("openai" if agent == "codex" else "anthropic")
@@ -218,36 +227,51 @@ def _spool_hook(root: Path, raw: str, *, agent: str, source: str) -> int:
         metadata.update({"transcript_path": str(transcript.resolve()),
                          "after_message_count": 0, "until_message_count": len(messages)})
         persist_spooled_context(root, "".join(messages), metadata)
-    except (OSError, UnicodeError, ValueError):
-        _failure_event(root, "transcript_capture_failed", agent=agent, source=source)
+    except (OSError, ValueError) as exc:
+        _failure_event(root, "transcript_capture_failed", agent=agent, source=source,
+                       stage="spool", payload=payload, error=exc)
         return 1
     if not spawn_spool_importer(root):
-        _failure_event(root, "importer_spawn_failed", agent=agent, source=source)
+        _failure_event(root, "importer_spawn_failed", agent=agent, source=source,
+                       stage="importer", payload=payload)
         return 1
     return 0
 
 
-def guard_capture_hook(root: Callable[[], Path], *, agent: str, source: str) -> Callable:
+def guard_capture_hook(
+    root: Callable[[], Path], *, agent: str, source: str,
+    parser: Callable[[str], dict] | None = None,
+) -> Callable:
     """Keep legacy writes gated and use incremental capture after SQLite publication."""
     def decorate(function: Callable) -> Callable:
         @wraps(function)
         def guarded(*args: Any, **kwargs: Any) -> Any:
             current = root().resolve()
+            payload = None
+            stage = "parse"
             try:
                 try:
+                    # Parse once before touching storage so even a failed gate can be traced.
+                    if parser is not None:
+                        payload = parser(sys.stdin.read())
+                        args = (payload, *args)
+                    stage = "gate"
                     with try_file_lock(current / "scripts/.locks/migration.lock") as acquired:
                         if not MemoryStore.is_initialized(current):
                             if acquired:
+                                stage = "capture"
                                 return function(*args, **kwargs)
-                            return _spool_hook(current, sys.stdin.read(), agent=agent, source=source)
-                    # Publication is atomic. SQLite serializes checkpoint updates,
-                    # so concurrent hooks can read their transcripts independently.
+                            stage = "spool"
+                            data = payload if payload is not None else sys.stdin.read()
+                            return _spool_hook(current, data, agent=agent, source=source)
+                    # Published SQLite serializes checkpoint updates without the gate.
+                    stage = "capture"
                     return function(*args, **kwargs)
                 except (OSError, ValueError, sqlite3.Error, StoreConflict) as exc:
                     # A failed normal hook needs the same durable visibility as
                     # cutover spooling, even when SQLite itself is unavailable.
                     _failure_event(current, f"capture_hook_failed:{type(exc).__name__}",
-                                   agent=agent, source=source, error=exc)
+                                   agent=agent, source=source, stage=stage, payload=payload, error=exc)
                     print("Capture failed; inspect health and original transcript.", file=sys.stderr)
                     return 1
             except OSError:

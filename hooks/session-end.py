@@ -44,15 +44,14 @@ MAX_CONTEXT_CHARS = 15_000
 MIN_TURNS_TO_FLUSH = 1
 
 
-@guard_capture_hook(lambda: ROOT, agent="claude_code", source="session-end")
-def main() -> None:
-    hook_input = parse_hook_payload(sys.stdin.read())
+@guard_capture_hook(lambda: ROOT, agent="claude_code", source="session-end", parser=parse_hook_payload)
+def main(hook_input: dict) -> None:
 
     session_id = hook_input.get("session_id", "unknown")
     source = hook_input.get("source", "unknown")
     transcript_path_str = hook_input.get("transcript_path", "")
 
-    logging.info("SessionEnd fired: session=%s source=%s", session_id, source)
+    logging.info("SessionEnd fired")
 
     transcript_path = require_transcript_path(transcript_path_str)
 

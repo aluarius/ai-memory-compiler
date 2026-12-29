@@ -372,3 +372,53 @@ def test_health_includes_uncompiled_archived_sources(monkeypatch, tmp_path: Path
     assert report.archived_daily_log_count == 1
     assert report.uncompiled_daily_logs == ["2026-01-01.md"]
     assert report.status == "attention"
+
+
+def test_capture_diagnostics_match_only_same_agent_session_and_turn(monkeypatch, tmp_path):
+    import capture_spool
+
+    store = _canonical_health(monkeypatch, tmp_path)
+    export_memory(store)
+    meta = {"agent": "codex", "session_id": "private-session", "turn_id": "private-turn"}
+    expected = store.enqueue("private-text", meta, identity="match")
+    for key in meta:
+        store.enqueue("private-text", {**meta, key: "other"}, identity=key)
+    capture_spool._spool_hook(tmp_path, json.dumps(meta), agent="codex", source="hook:stop")
+    report = health.collect_health()
+    failure, = report.capture_failures
+    assert failure["created"]
+    assert failure["transcript_state"] == "absent"
+    assert failure["session_job_count"] == 2
+    assert failure["turn_jobs"] == [{"id": expected, "status": "pending"}]
+    assert report.status == "attention"
+    formatted = health.format_report(report)
+    assert "private-" not in formatted + json.dumps(failure)
+    assert "missing_transcript_path" in formatted
+    assert expected in formatted
+    path = tmp_path / report.capture_spool_files[0]
+    archive = path.parent / "resolved" / "batch"
+    archive.mkdir(parents=True)
+    path.rename(archive / path.name)
+    after = health.collect_health()
+    assert not after.capture_failures and not after.capture_spool_files
+    assert after.status == "ok"
+
+
+def test_capture_health_handles_legacy_and_broken_markers(monkeypatch, tmp_path):
+    store = _canonical_health(monkeypatch, tmp_path)
+    export_memory(store)
+    folder = tmp_path / "reports/capture-spool/failures"
+    folder.mkdir(parents=True)
+    (folder / "legacy.json").write_text(json.dumps({
+        "kind": "capture_spool_failed", "reason": "capture_hook_failed:ValueError",
+        "agent": "codex", "source": "hook:stop",
+    }))
+    (folder / "broken.json").write_text('{"private-text":')
+    (folder / "unexpected.json").write_text(json.dumps({
+        "reason": "private-data", "stage": "private-data", "refs": {"turn_id": ["private-data"]},
+    }))
+    report = health.collect_health()
+    assert report.status == "attention" and len(report.capture_failures) == 3
+    assert "private-" not in health.format_report(report) + json.dumps(report.capture_failures)
+    assert "capture_hook_failed:ValueError" in health.format_report(report)
+    assert "unreadable" in health.format_report(report)
