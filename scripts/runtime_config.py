@@ -15,6 +15,7 @@ DEFAULT_RUNTIME_CONFIG = {
     "lint_runtime": "claude",
     "codex_model": None,
     "codex_flush_limit_per_10m": 0,
+    "codex_flush_batch_size": 1,
     # Project pin overrides stale binaries inherited from installed hooks/services.
     "codex_bin": None,
     "codex_isolate_config": False,
@@ -66,6 +67,16 @@ def codex_flush_limit(config: dict) -> int:
     if type(limit) is not int or not 0 <= limit <= 10_000:
         raise ValueError("codex_flush_limit_per_10m must be an integer from 0 to 10000")
     return limit
+
+
+def codex_flush_batch_size(config: dict) -> int:
+    """Maximum number of independent conversations in a background Codex request."""
+    if config.get("flush_runtime") != "codex":
+        return 1
+    size = config.get("codex_flush_batch_size", 1)
+    if type(size) is not int or not 1 <= size <= 3:
+        raise ValueError("codex_flush_batch_size must be an integer from 1 to 3")
+    return size
 
 
 def get_codex_model() -> str | None:

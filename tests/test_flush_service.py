@@ -22,6 +22,7 @@ SAVED = "**Context:** SQLite memory migration\n\n**Lessons Learned:**\n- Acquire
 
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch) -> MemoryStore:
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", tmp_path / "runtime-config.json")
     result = MemoryStore(tmp_path)
     result.initialize()
     async def forbidden(*args, **kwargs) -> ModelResult:
@@ -597,3 +598,199 @@ def test_rate_limit_callback_reports_pending_cli_retry_and_does_not_repeat_job(s
     (until, notice), = seen
     assert notice == {"job_id": job_id, "attempt": 1, "retry_at": until}
     assert store.jobs()[0]["attempts"] == 1
+
+
+def batch_model(store, monkeypatch, respond):
+    config = store.root / "runtime-config.json"
+    config.write_text(json.dumps({"flush_runtime": "codex", "codex_flush_batch_size": 3}))
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", config)
+    calls = []
+
+    async def call(prompt, **kwargs):
+        schema = json.loads(kwargs["codex_output_schema"].read_text())
+        calls.append((prompt, schema))
+        return ModelResult(text=respond(prompt, schema), runtime="codex")
+
+    monkeypatch.setattr(flush_service, "call_readonly_model", call)
+    return calls
+
+
+def batch_enqueue(store, name, day=1, size=1):
+    return store.enqueue(name * size, {
+        "session_id": name, "captured_at": f"2026-10-{day:02d}T12:05:00+05:00"
+    }, identity=name)
+
+
+def test_batch_maps_reversed_answers_to_dates_and_counts_one_request(store, monkeypatch):
+    import time
+    ids = [batch_enqueue(store, name, i) for i, name in enumerate(("alpha", "beta", "gamma"), 1)]
+    batch_enqueue(store, "next", 4)
+    store.event("flush_complete", "pre-upgrade")
+
+    def reply(prompt, schema):
+        items = json.loads(prompt.split("\n## Independent conversations\n\n")[1])
+        assert set(items) == set(schema["required"]) == set(schema["properties"])
+        assert not schema["additionalProperties"]
+        assert list(items.values()) == ["alpha", "beta", "gamma"]
+        assert all(jid not in prompt for jid in ids)
+        return json.dumps({key: ({"entry": "FLUSH_OK"} if name == "beta"
+                                else json.loads(codex_entry(context=f"Saved {name}")))
+                           for key, name in reversed(items.items())})
+
+    calls = batch_model(store, monkeypatch, reply)
+    assert flush_service.process_jobs(store, limit=3, background=True) == 0
+    assert len(calls) == 1
+    assert [j["status"] for j in store.jobs()] == ["done", "done", "done", "pending"]
+    assert store.next_background_flush(2, time.time()) is not None
+    assert store.next_background_flush(3, time.time()) is None
+    for name, day in (("alpha", 1), ("gamma", 3)):
+        raw = store.read_source(f"daily/2026-10-0{day}.md")
+        assert raw.count(f"Saved {name}") == 1
+        assert (store.root / f"daily/2026-10-0{day}.md").read_text() == raw
+    assert store.read_source("daily/2026-10-02.md") is None
+    with store.connect(readonly=True) as db:
+        events = [json.loads(r[0]) for r in db.execute(
+            "SELECT detail FROM runtime_events WHERE kind='flush_request'")]
+    assert len(events) == 1 and events[0]["job_ids"] == ids
+    assert "alpha" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("bad", ["missing", "empty", "wrong_type"])
+def test_one_corrupt_result_does_not_repeat_valid_siblings(store, monkeypatch, bad):
+    ids = [batch_enqueue(store, name) for name in ("alpha", "beta", "gamma")]
+
+    def reply(prompt, schema):
+        a, b, c = schema["required"]
+        results = {a: json.loads(codex_entry(context="Saved alpha")), c: {"entry": "FLUSH_OK"}}
+        if bad != "missing":
+            results[b] = {"entry": {} if bad == "empty" else "private input"}
+        return json.dumps(results)
+
+    calls = batch_model(store, monkeypatch, reply)
+    assert flush_service.process_jobs(store, limit=3, background=True) == 1
+    assert len(calls) == 1
+    assert [j["status"] for j in store.jobs()] == ["done", "failed", "done"]
+    assert "private" not in store.jobs()[1]["last_error"]
+    assert store.get_state("job_malformed_attempts:" + ids[1]) == 1
+    assert not store.get_state("flush_worker", {}).get("cooldown_until")
+    assert store.read_source("daily/2026-10-01.md").count("Saved alpha") == 1
+    batch_enqueue(store, "fourth")
+    single = stub_model(monkeypatch)
+    assert flush_service.process_jobs(store, job_id=ids[1], force=True) == 0
+    assert len(single) == 1 and "fourth" not in single[0]["prompt"]
+    assert store.jobs()[-1]["status"] == "pending"
+
+
+def test_batch_provider_error_keeps_every_context_and_spends_one_slot(store, monkeypatch):
+    for name in ("alpha", "beta", "gamma", "delta"):
+        batch_enqueue(store, name)
+
+    def offline(*args):
+        raise RuntimeError("private error")
+
+    calls = batch_model(store, monkeypatch, offline)
+    assert flush_service.process_jobs(store, limit=4, background=True) == 1
+    assert len(calls) == 1 and store.get_state("flush_worker")["cooldown_until"]
+    assert [j["status"] for j in store.jobs()] == ["failed"] * 3 + ["pending"]
+    for job in store.jobs()[:3]:
+        assert job["context"] and "private" not in job["last_error"]
+        assert not store.get_state("job_malformed_attempts:" + job["id"])
+
+
+def test_batch_respects_aggregate_size_and_job_limit(store, monkeypatch):
+    for name in "ABCD":
+        batch_enqueue(store, name, size=16000)
+
+    def reply(prompt, schema):
+        if schema["required"] == ["entry"]:
+            return '{"entry":"FLUSH_OK"}'
+        return json.dumps({k: {"entry": "FLUSH_OK"} for k in schema["required"]})
+
+    calls = batch_model(store, monkeypatch, reply)
+    assert flush_service.process_jobs(store, limit=3, background=True) == 0
+    assert [len(schema["required"]) for _, schema in calls] == [2, 1]
+    assert len(store.jobs(["pending"])) == 1
+
+
+def test_batch_lease_reassignment_cannot_publish_stale_item(store, monkeypatch):
+    a, b = [batch_enqueue(store, name) for name in ("alpha", "beta")]
+
+    def reassign(prompt, schema):
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET lease_until=0 WHERE id=?", (a,))
+        store.claim_job(a)
+        return json.dumps({k: json.loads(codex_entry(context="Retained item"))
+                           for k in schema["required"]})
+
+    batch_model(store, monkeypatch, reassign)
+    assert flush_service.process_jobs(store, limit=2, background=True) == 1
+    assert [j["status"] for j in store.jobs()] == ["running", "done"]
+    assert store.read_source("daily/2026-10-01.md").count("Retained item") == 1
+
+
+@pytest.mark.parametrize("size", [0, -1, 4, True, 2.5, "3"])
+def test_invalid_batch_size_does_not_claim_jobs(store, monkeypatch, size):
+    batch_enqueue(store, "alpha")
+    config = store.root / "runtime-config.json"
+    config.write_text(json.dumps({"flush_runtime": "codex", "codex_flush_batch_size": size}))
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", config)
+    with pytest.raises(ValueError, match="codex_flush_batch_size"):
+        flush_service.process_jobs(store, limit=2, background=True)
+    assert store.jobs()[0]["attempts"] == 0
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "unknown", "invalid_json"])
+def test_batch_ambiguous_envelope_fails_closed(store, monkeypatch, bad):
+    for name in ("alpha", "beta"):
+        batch_enqueue(store, name)
+
+    def ambiguous(prompt, schema):
+        keys = schema["required"]
+        raw = json.dumps({key: {"entry": "FLUSH_OK"} for key in keys})
+        if bad == "invalid_json":
+            return raw[:-1]
+        key = keys[0] if bad == "duplicate" else "unexpected"
+        return raw[:-1] + ', "' + key + '": {"entry": "FLUSH_OK"}}'
+
+    batch_model(store, monkeypatch, ambiguous)
+    assert flush_service.process_jobs(store, limit=2, background=True) == 1
+    assert [j["status"] for j in store.jobs()] == ["failed", "failed"]
+    assert store.read_source("daily/2026-10-01.md") is None
+
+
+def test_background_retries_solo_then_batches_fresh_jobs(store, monkeypatch):
+    for name in ("alpha", "beta", "gamma", "delta"):
+        batch_enqueue(store, name)
+    retry = store.claim_job()
+    store.fail_job(retry["id"], retry["lease_token"], "transient", delay_seconds=0)
+
+    def reply(prompt, schema):
+        if schema["required"] == ["entry"]:
+            assert "alpha" in prompt and "beta" not in prompt
+            return '{"entry": "FLUSH_OK"}'
+        return json.dumps({k: {"entry": "FLUSH_OK"} for k in schema["required"]})
+
+    calls = batch_model(store, monkeypatch, reply)
+    assert flush_service.process_jobs(store, limit=4, background=True) == 0
+    assert [len(schema["required"]) for _, schema in calls] == [1, 3]
+    assert [j["attempts"] for j in store.jobs()] == [2, 1, 1, 1]
+
+
+def test_batch_counts_retry_notices_once_per_request(store, monkeypatch):
+    for name in ("alpha", "beta", "gamma"):
+        batch_enqueue(store, name)
+    batch_model(store, monkeypatch, None)
+
+    async def throttled(prompt, **kwargs):
+        kwargs["on_rate_limit"](1234.0)
+        schema = json.loads(kwargs["codex_output_schema"].read_text())
+        return ModelResult(text=json.dumps({k: {"entry": "FLUSH_OK"} for k in schema["required"]}),
+                           runtime="codex")
+
+    monkeypatch.setattr(flush_service, "call_readonly_model", throttled)
+    assert flush_service.process_jobs(store, limit=3, background=True) == 0
+    with store.connect(readonly=True) as db:
+        events = [json.loads(r[0]) for r in db.execute(
+            "SELECT detail FROM runtime_events WHERE kind='flush_request'")]
+    assert len(events) == 1 and events[0]["http_429"] == 1 and events[0]["duration_ms"] >= 0
+    assert len(store.jobs(["done"])) == 3

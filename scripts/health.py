@@ -30,7 +30,7 @@ from config import (
 )
 from memory_export import snapshot_files
 from memory_store import MemoryStore, content_hash
-from runtime_config import codex_flush_limit, load_runtime_config
+from runtime_config import codex_flush_batch_size, codex_flush_limit, load_runtime_config
 from utils import file_hash
 
 FAILED_FLUSH_DIR = REPORTS_DIR / "failed-flushes"
@@ -408,6 +408,7 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
     background_after = None
     if not database_errors:
         try:
+            codex_flush_batch_size(config)
             background_after = store.next_background_flush(codex_flush_limit(config), time.time())
         except (OSError, sqlite3.Error, ValueError) as exc:
             runtime_errors.append(f"Cannot determine background flush budget ({type(exc).__name__})")

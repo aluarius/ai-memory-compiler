@@ -448,8 +448,12 @@ class MemoryStore:
             ).fetchone()
             if not ready:
                 return None
+            # Before the first request record each completion represented one call.
+            # Later completions are per conversation and would double-count the budget.
             event = db.execute(
-                "SELECT created FROM runtime_events WHERE kind='flush_complete' "
+                "SELECT created FROM runtime_events WHERE kind='flush_request' OR "
+                "(kind='flush_complete' AND id < COALESCE((SELECT MIN(id) FROM runtime_events "
+                "WHERE kind='flush_request'), 9223372036854775807)) "
                 "ORDER BY id DESC LIMIT 1 OFFSET ?", (limit - 1,),
             ).fetchone()
         if event is None:
@@ -461,6 +465,17 @@ class MemoryStore:
         return None
 
     def claim_job(self, job_id: str | None = None, *, force: bool = False, lease_seconds: float = 1500) -> dict | None:
+        jobs = self.claim_jobs(1, job_id=job_id, force=force, lease_seconds=lease_seconds)
+        return jobs[0] if jobs else None
+
+    def claim_jobs(
+        self, limit: int, *, job_id: str | None = None, force: bool = False, lease_seconds: float = 1500,
+    ) -> list[dict]:
+        """Lease a FIFO prefix in one transaction. Retry or oversized jobs run alone."""
+        if type(limit) is not int or not 1 <= limit <= 3:
+            raise ValueError("Flush batch limit must be an integer from 1 to 3")
+        if job_id or force:
+            limit = 1
         if not math.isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError("Lease duration must be positive")
         now = time.time()
@@ -473,15 +488,26 @@ class MemoryStore:
             if job_id:
                 conditions.append("id=?")
                 params.append(job_id)
-            row = conn.execute("SELECT * FROM jobs WHERE " + " AND ".join(conditions) + " ORDER BY created,rowid LIMIT 1", params).fetchone()
-            if not row:
-                return None
-            token = str(uuid.uuid4())
-            conn.execute("""UPDATE jobs SET status='running',attempts=attempts+1,
-                lease_token=?,lease_until=?,updated=? WHERE id=?""", (token, now + lease_seconds, timestamp(), row["id"]))
-            result = dict(conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
-            result["metadata"] = json.loads(result.pop("metadata_json"))
-            return result
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE " + " AND ".join(conditions) + " ORDER BY created,rowid LIMIT ?",
+                [*params, limit],
+            ).fetchall()
+            jobs = []
+            chars = 0
+            for row in rows:
+                chars += len(row["context"])
+                if jobs and (row["attempts"] or chars > 32_000):
+                    break
+                token = str(uuid.uuid4())
+                conn.execute("""UPDATE jobs SET status='running',attempts=attempts+1,
+                    lease_token=?,lease_until=?,updated=? WHERE id=?""",
+                    (token, now + lease_seconds, timestamp(), row["id"]))
+                job = dict(conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+                job["metadata"] = json.loads(job.pop("metadata_json"))
+                jobs.append(job)
+                if row["attempts"]:
+                    break
+            return jobs
 
     def renew_job_lease(self, job_id: str, token: str, *, lease_seconds: float = 1500) -> None:
         """Renew an unchanged owner's lease, including after machine sleep.

@@ -158,10 +158,26 @@ slot. Additional hooks keep committing their contexts and checkpoints.
 For Codex, the optional integer `codex_flush_limit_per_10m` in
 `scripts/runtime-config.json` sets a local rolling budget. The default 0
 disables pacing. A value of 5 waits until the oldest of the last five
-successful flushes is ten minutes old. All recorded flush completions
-count, including no-memory results and manual calls. Only automatic Codex
+model calls is ten minutes old. One batch uses one slot. Completed calls
+include errors, no-memory results and manual calls. Only automatic Codex
 drains wait. Waits hold no job lease or model lock. This budget is local
 to one store and does not predict the account's actual provider quota.
+
+Set `codex_flush_batch_size` to 2 or 3 for automatic Codex drains (default
+1). The worker groups already queued first attempts in FIFO order, up to
+32,000 context characters combined. There is no wait to fill a batch.
+Large individual contexts, retries and manual calls run alone. The drain
+limit continues to count jobs. Set the size to 1 to disable grouping.
+Grouped contexts share a model prompt. Use 1 for strict input isolation.
+
+Each request uses fresh opaque keys and a strict per-key output schema.
+A missing or invalid entry fails only its job. Ambiguous JSON, unknown
+keys and duplicate fields invalidate the response. Valid entries retain
+their own capture dates and leases and are published in one export.
+The SQLite runtime event `flush_request` stores job IDs, elapsed milliseconds
+and the number of detected HTTP 429 retry notices. A CLI retry stays within
+the same invocation. Earlier `flush_complete` events still count for pacing
+until the first request record. Later ones track individual job outcomes.
 
 `health.py --json` reports `background_flush_after` for local pacing and
 `flush_rate_limit` for an active CLI HTTP 429 wait. Both use Unix seconds.
