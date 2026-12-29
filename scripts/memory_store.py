@@ -436,6 +436,30 @@ class MemoryStore:
                 self._set(conn, "capture_checkpoints", state)
             return ids
 
+    def next_background_flush(self, limit: int, now: float) -> float | None:
+        """Earliest next automatic call when the rolling ten-minute budget is full."""
+        if not limit:
+            return None
+        with self.connect(readonly=True) as db:
+            ready = db.execute(
+                "SELECT 1 FROM jobs WHERE kind='flush' AND next_attempt<=? AND "
+                "(status IN ('pending','failed') OR (status='running' AND lease_until<?)) LIMIT 1",
+                (now, now),
+            ).fetchone()
+            if not ready:
+                return None
+            event = db.execute(
+                "SELECT created FROM runtime_events WHERE kind='flush_complete' "
+                "ORDER BY id DESC LIMIT 1 OFFSET ?", (limit - 1,),
+            ).fetchone()
+        if event is None:
+            return None
+        completed = datetime.fromisoformat(event[0]).timestamp()
+        # Timestamps have second precision. Ignore future times after a clock rollback.
+        if completed <= now < completed + 601:
+            return completed + 601
+        return None
+
     def claim_job(self, job_id: str | None = None, *, force: bool = False, lease_seconds: float = 1500) -> dict | None:
         if not math.isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError("Lease duration must be positive")

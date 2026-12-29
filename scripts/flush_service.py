@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,7 +24,7 @@ from locking import file_lock
 from memory_export import export_memory
 from memory_store import MemoryStore, StoreConflict
 from model_runtime import ModelResult, call_readonly_model
-from runtime_config import get_task_runtime
+from runtime_config import codex_flush_limit, get_task_runtime, load_runtime_config
 from session_utils import SessionMetadata, format_session_header
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -212,7 +214,16 @@ def _daily_entry(response: str, metadata: dict[str, Any], captured: datetime) ->
     return f"### Session ({captured:%H:%M})\n\n{header}\n_Capture: {capture}_\n\n{response}\n\n"
 
 
-async def _extract(context: str) -> ModelResult:
+async def _extract(store: MemoryStore, job: dict) -> ModelResult:
+    def rate_limited(retry_at: float) -> None:
+        # Diagnostic only. The CLI owns retries and the worker keeps its lease.
+        try:
+            store.set_state("flush_rate_limit", {
+                "job_id": job["id"], "attempt": job["attempts"], "retry_at": retry_at,
+            })
+        except (OSError, sqlite3.Error, ValueError):
+            pass  # Telemetry must not interrupt a running model call.
+
     with tempfile.TemporaryDirectory(prefix="memory-flush-") as temporary:
         runtime = get_task_runtime("flush")
         schema = None
@@ -220,9 +231,9 @@ async def _extract(context: str) -> ModelResult:
             schema = Path(temporary) / "flush-schema.json"
             schema.write_text(json.dumps(_CODEX_SCHEMA), encoding="utf-8")
         return await call_readonly_model(
-            build_flush_prompt(context, structured=schema is not None),
+            build_flush_prompt(job["context"], structured=schema is not None),
             cwd=Path(temporary), task="flush", runtime=runtime, codex_output_schema=schema,
-            timeout_seconds=MODEL_TIMEOUT_SECONDS,
+            timeout_seconds=MODEL_TIMEOUT_SECONDS, on_rate_limit=rate_limited,
         )
 
 
@@ -241,8 +252,25 @@ def _record_failure(store: MemoryStore, job: dict, detail: str, *, provider: boo
     store.event("flush_failed", f"{job['id']}: {detail}")
 
 
+@contextmanager
+def _model_slot(store: MemoryStore, background: bool) -> Iterator[None]:
+    """Recheck the budget after a competing worker releases the model lock."""
+    while True:
+        with file_lock(store.root / "scripts/.locks/flush-llm.lock"):
+            now = time.time()
+            after = None
+            if background and store.get_state("flush_worker", {}).get("cooldown_until", 0) <= now:
+                after = store.next_background_flush(codex_flush_limit(load_runtime_config()), now)
+            if after is None:
+                yield
+                return
+        # Sleep without a model lock, database transaction or job lease.
+        time.sleep(min(30, after - now))
+
+
 def process_jobs(
     store: MemoryStore, *, job_id: str | None = None, limit: int = 1, force: bool = False,
+    background: bool = False,
 ) -> int:
     """Process at most limit jobs; return 1 on failure and 0 on success/no eligible work.
 
@@ -253,8 +281,9 @@ def process_jobs(
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         raise ValueError("Job limit must be a positive integer")
     status = 0
+    exported = False
     for _ in range(limit):
-        with file_lock(store.root / "scripts/.locks/flush-llm.lock"):
+        with _model_slot(store, background):
             worker = store.get_state("flush_worker", {})
             if not force and worker.get("cooldown_until", 0) > time.time():
                 print("Flush runtime is cooling down after a failure; queued contexts are retained.")
@@ -265,7 +294,7 @@ def process_jobs(
                 break
             failure_detail: str | None = None
             try:
-                result = asyncio.run(_extract(job["context"]))
+                result = asyncio.run(_extract(store, job))
             except CodexExecutableError:
                 failure_detail = CodexExecutableError.hint
             except Exception as exc:
@@ -305,15 +334,49 @@ def process_jobs(
                 break
             store.set_state("flush_worker", {"cooldown_until": 0})
             store.event("flush_complete", f"{job['id']}: {'no memory' if not entry else captured.date().isoformat()}")
+        # A subsequent claim can block behind a CLI retry for minutes. Publish
+        # committed entries now, outside the model lock and under the export lock.
+        if entry:
+            status |= _export_committed(store)
+            exported = True
         if job_id is not None:
             break
+    if not exported:
+        # A no-work invocation can still repair a previous publication failure.
+        status |= _export_committed(store)
+    return status
+
+
+def _export_committed(store: MemoryStore) -> int:
     try:
         export_memory(store)
     except (OSError, RuntimeError, ValueError) as exc:
         store.event("export_failed", f"flush: {sanitize(str(exc))[:1000]}")
         print("Canonical flush results are retained; Markdown export failed.")
         return 1
-    return status
+    return 0
+
+
+def _background_drain(store: MemoryStore, limit: int) -> int:
+    from capture_service import background_slot, spawn_worker
+
+    with background_slot(store) as owner:
+        if not owner:
+            return 0
+        status = process_jobs(store, limit=limit, background=True)
+
+    # Recheck after unlocking. A concurrent capture either saw our lock and
+    # committed before this read, or can start its own drainer. Never claim
+    # work here, and never respawn into a provider-wide cooldown.
+    if store.get_state("flush_worker", {}).get("cooldown_until", 0) <= time.time():
+        with store.connect(readonly=True) as db:
+            pending = db.execute(
+                "SELECT id FROM jobs WHERE kind='flush' AND status='pending' "
+                "AND next_attempt<=? LIMIT 1", (time.time(),),
+            ).fetchone()
+        if pending and not spawn_worker(store, [pending["id"]]):
+            return 1
+    return status or maybe_trigger_compilation(store)
 
 
 def compilation_args(store: MemoryStore, now: datetime | None = None) -> list[str] | None:
@@ -385,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT_DIR)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--job-id")
+    mode.add_argument("--background", action="store_true", help="Coalesce hook-triggered drains")
     mode.add_argument("--drain", action="store_true", help="Process pending jobs and eligible or expired retries")
     mode.add_argument("--retry-failed", action="store_true", help="Process eligible failed jobs and expired leases")
     parser.add_argument("--limit", type=int)
@@ -396,7 +460,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source")
     parser.add_argument("--captured-at")
     args = parser.parse_args(argv)
-    queue_mode = args.job_id is not None or args.drain or args.retry_failed
+    if args.background and args.force:
+        parser.error("Background drains always respect cooldowns")
+    queue_mode = args.job_id is not None or args.drain or args.retry_failed or args.background
     if queue_mode and (args.context_file is not None or args.session_id is not None):
         parser.error("Choose a queued job mode or positional context_file and session_id")
     if not queue_mode and (args.context_file is None or args.session_id is None):
@@ -410,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
         store = MemoryStore(args.root)
         from capture_spool import import_spooled_contexts
         import_spooled_contexts(store)
+        if args.background:
+            return _background_drain(store, limit)
         if args.context_file is not None:
             from memory_migrate import recovery_metadata
             legacy = args.context_file.name.startswith(("import-flush-", "session-flush-", "flush-context-"))

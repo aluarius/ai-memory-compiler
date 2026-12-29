@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ class ModelResult:
 async def call_readonly_model(
     prompt: str, *, cwd: Path, task: str, timeout_seconds: float = 1200,
     runtime: str | None = None, codex_output_schema: Path | None = None,
+    on_rate_limit: Callable[[float], None] | None = None,
 ) -> ModelResult:
     """Return the successful final response; callers own runtime serialization."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -33,6 +35,7 @@ async def call_readonly_model(
         text = await asyncio.to_thread(
             run_codex_prompt, prompt, cwd=cwd, allow_edits=False,
             model=model, timeout_seconds=timeout_seconds, output_schema=codex_output_schema,
+            on_rate_limit=on_rate_limit,
         )
         return ModelResult(text=text, runtime=runtime, model=model)
 

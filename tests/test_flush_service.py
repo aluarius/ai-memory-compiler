@@ -488,3 +488,112 @@ def test_bad_codex_shape_retains_job_without_provider_cooldown(store, monkeypatc
     assert store.get_state("job_malformed_attempts:" + job_id, 0) == 1
     assert not store.get_state("flush_worker", {}).get("cooldown_until")
     assert store.list_sources() == []
+
+
+def test_daily_is_published_before_next_model_call(store, monkeypatch):
+    first = enqueue(store)
+    enqueue(store, "s2")
+    observations = []
+
+    async def extract(prompt, **kwargs):
+        path = store.root / "daily/2026-08-30.md"
+        observations.append(path.read_text().count(SAVED) if path.exists() else 0)
+        return ModelResult(text=SAVED)
+
+    monkeypatch.setattr(flush_service, "call_readonly_model", extract)
+    assert flush_service.process_jobs(store, limit=3) == 0
+    assert observations == [0, 1]
+    assert store.read_source("daily/2026-08-30.md").count(SAVED) == 2
+    assert flush_service.process_jobs(store, job_id=first) == 0
+    assert observations == [0, 1]
+
+
+def test_busy_background_worker_coalesces_hooks_and_hands_off_pending_jobs(store, monkeypatch):
+    import capture_service
+
+    enqueue(store)
+    wakeups = []
+    calls = []
+
+    async def extract(prompt, **kwargs):
+        calls.append(True)
+        pending = enqueue(store, "new")
+        assert capture_service.spawn_worker(store, [pending])
+        assert flush_service.main(["--root", str(store.root), "--background"]) == 0
+        assert not wakeups
+        return ModelResult(text=SAVED)
+
+    monkeypatch.setattr(capture_service.subprocess, "Popen",
+                        lambda cmd, **kw: wakeups.append(cmd))
+    monkeypatch.setattr(flush_service, "call_readonly_model", extract)
+    args = ["--root", str(store.root), "--background", "--limit", "1"]
+    assert flush_service.main(args) == 0
+    assert len(calls) == 1
+    assert len(wakeups) == 1 and "--background" in wakeups[0]
+    assert len(store.jobs(["pending"])) == 1
+    stub_model(monkeypatch)
+    assert flush_service.main(args) == 0
+    assert len(store.jobs(["done"])) == 2
+    assert len(wakeups) == 1
+
+
+def test_background_does_not_respawn_into_provider_cooldown(store, monkeypatch):
+    enqueue(store)
+    enqueue(store, "second")
+
+    async def offline(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(flush_service, "call_readonly_model", offline)
+    assert flush_service.main(["--root", str(store.root), "--background"]) == 1
+    assert [j["status"] for j in store.jobs()] == ["failed", "pending"]
+
+
+def test_background_budget_sleeps_without_lease_or_model_lock(store, monkeypatch):
+    from capture_spool import try_file_lock
+    import time
+
+    config = store.root / "runtime-config.json"
+    config.write_text(json.dumps({"flush_runtime": "codex", "codex_flush_limit_per_10m": 2}))
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", config)
+    store.event("flush_complete", "first")
+    store.event("flush_failed", "not a completion")
+    now = time.time()
+    assert store.next_background_flush(2, now) is None
+    store.event("flush_complete", "second")
+    assert store.next_background_flush(2, now) is None  # idle
+    job_id = enqueue(store)
+    assert 598 < store.next_background_flush(2, now) - now <= 601
+    sleeps = []
+
+    def advance(delay):
+        assert store.jobs()[0]["attempts"] == 0
+        with try_file_lock(store.root / "scripts/.locks/flush-llm.lock") as free:
+            assert free
+        sleeps.append(delay)
+        with store.transaction() as db:
+            db.execute("UPDATE runtime_events SET created='2000-01-01T00:00:00+00:00'")
+
+    monkeypatch.setattr(flush_service.time, "sleep", advance)
+    calls = stub_model(monkeypatch)
+    assert flush_service.main(["--root", str(store.root), "--background"]) == 0
+    assert sleeps and len(calls) == 1
+    assert store.jobs()[0]["id"] == job_id and store.jobs()[0]["status"] == "done"
+
+
+def test_rate_limit_callback_reports_pending_cli_retry_and_does_not_repeat_job(store, monkeypatch):
+    import time
+    job_id = enqueue(store)
+    seen = []
+
+    async def limited(prompt, **kwargs):
+        retry_at = time.time() + 522
+        kwargs["on_rate_limit"](retry_at)
+        seen.append((retry_at, store.get_state("flush_rate_limit")))
+        return ModelResult(text=SAVED)
+
+    monkeypatch.setattr(flush_service, "call_readonly_model", limited)
+    assert flush_service.process_jobs(store, limit=3) == 0
+    (until, notice), = seen
+    assert notice == {"job_id": job_id, "attempt": 1, "retry_at": until}
+    assert store.jobs()[0]["attempts"] == 1

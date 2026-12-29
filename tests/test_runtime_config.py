@@ -122,3 +122,14 @@ def test_codex_binary_pin_is_optional_project_configuration(tmp_path, monkeypatc
 
     config_path.write_text('{"codex_bin": "/service/codex"}', encoding="utf-8")
     assert runtime_config.get_codex_bin() == "/service/codex"
+
+
+def test_codex_autodrain_budget_is_explicit_and_scoped():
+    assert runtime_config.codex_flush_limit({"flush_runtime": "codex"}) == 0
+    assert runtime_config.codex_flush_limit({"flush_runtime": "claude",
+                                             "codex_flush_limit_per_10m": 5}) == 0
+    cfg = {"flush_runtime": "codex", "codex_flush_limit_per_10m": 5}
+    assert runtime_config.codex_flush_limit(cfg) == 5
+    for invalid in [True, -1, "5", 1.5]:
+        with pytest.raises(ValueError):
+            runtime_config.codex_flush_limit({**cfg, "codex_flush_limit_per_10m": invalid})

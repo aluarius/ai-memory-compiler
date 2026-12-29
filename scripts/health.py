@@ -30,7 +30,7 @@ from config import (
 )
 from memory_export import snapshot_files
 from memory_store import MemoryStore, content_hash
-from runtime_config import load_runtime_config
+from runtime_config import codex_flush_limit, load_runtime_config
 from utils import file_hash
 
 FAILED_FLUSH_DIR = REPORTS_DIR / "failed-flushes"
@@ -74,6 +74,8 @@ class HealthReport:
     database_errors: list[str] = field(default_factory=list)
     job_counts: dict[str, int] = field(default_factory=dict)
     operational_jobs: list[dict[str, Any]] = field(default_factory=list)
+    flush_rate_limit: dict[str, Any] | None = None
+    background_flush_after: float | None = None
     export_drift: list[str] = field(default_factory=list)
     capture_spool_files: list[str] = field(default_factory=list)
     capture_failures: list[dict[str, Any]] = field(default_factory=list)
@@ -335,11 +337,26 @@ def _export_drift(root: Path, snapshot: dict) -> list[str]:
     return drift
 
 
+def _active_rate_limit(state: dict, jobs: list[dict]) -> dict | None:
+    if not isinstance(state, dict):
+        return None
+    until = state.get("retry_at")
+    now = time.time()
+    if not isinstance(until, (float, int)) or not now < until < now + 1_000_000:
+        return None
+    for job in jobs:
+        if (job["id"] == state.get("job_id") and job["attempts"] == state.get("attempt")
+                and job["status"] == "running" and (job["lease_until"] or 0) > now):
+            return {"job_id": job["id"], "retry_at": until}
+    return None
+
+
 def _collect_canonical_health(store: MemoryStore) -> HealthReport:
     """Inspect canonical state without writes, model calls, or legacy-state fallback."""
     snapshot: dict | None = None
     jobs: list[dict] = []
     database_errors: list[str] = []
+    rate_limit = None
     issues: list[dict] = []
     try:
         MemoryStore.is_initialized(store.root)
@@ -347,6 +364,8 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
         if not database_errors:
             snapshot = store.snapshot()
             jobs = store.jobs(("pending", "running", "failed", "quarantined"))
+            if any(job["status"] == "running" for job in jobs):
+                rate_limit = _active_rate_limit(store.get_state("flush_rate_limit", {}), jobs)
             issues = lint.structural_checks(snapshot)
     except (sqlite3.Error, ValueError, OSError) as exc:
         database_errors.append(str(exc))
@@ -386,6 +405,12 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
         last_compile = PipelineLogStatus("unknown", None)
     config = load_runtime_config()
     runtime_errors = _runtime_errors(config)
+    background_after = None
+    if not database_errors:
+        try:
+            background_after = store.next_background_flush(codex_flush_limit(config), time.time())
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            runtime_errors.append(f"Cannot determine background flush budget ({type(exc).__name__})")
     status = _overall_status(
         issue_counts=counts, failed_flush_count=len(operational), permanent_failed_count=0,
         pending_flush_count=len(drift) + len(spool_files),
@@ -405,6 +430,7 @@ def _collect_canonical_health(store: MemoryStore) -> HealthReport:
         runtime_config=config, runtime_errors=runtime_errors,
         backend="sqlite", database_errors=database_errors,
         job_counts=job_counts, operational_jobs=operational_jobs, export_drift=drift,
+        flush_rate_limit=rate_limit, background_flush_after=background_after,
         capture_spool_files=spool_files,
         capture_failures=capture_failures(store, failures, database_ok=not database_errors),
     )
@@ -477,6 +503,13 @@ def format_report(report: HealthReport, *, max_items: int = 8) -> str:
         lines.extend(_format_list(report.database_errors, max_items=max_items))
         lines.extend([f"- Jobs: {json.dumps(report.job_counts, sort_keys=True)}", f"- Export drift: {len(report.export_drift)}"])
         lines.extend(_format_list(report.export_drift, max_items=max_items))
+        if report.background_flush_after:
+            after = datetime.fromtimestamp(report.background_flush_after).astimezone()
+            lines.append(f"- Local Codex flush budget: next slot at {after.isoformat(timespec='seconds')}")
+        if report.flush_rate_limit:
+            limit = report.flush_rate_limit
+            retry = datetime.fromtimestamp(limit["retry_at"]).astimezone().isoformat(timespec="seconds")
+            lines.append(f"- Codex HTTP 429: {limit['job_id']} waiting for CLI retry at {retry}")
         if report.capture_spool_files:
             lines.append(f"- Capture spool attention: {len(report.capture_spool_files)}")
             summaries = {f["file"]: _format_failure(f) for f in report.capture_failures}

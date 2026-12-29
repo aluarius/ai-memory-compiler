@@ -468,3 +468,30 @@ Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(json.dump
     args = json.loads(codex_exec.run_codex_prompt("test", output_schema=schema, **options))
     assert args[args.index("--output-schema") + 1] == str(schema)
     assert "--output-schema" not in json.loads(codex_exec.run_codex_prompt("test", **options))
+
+
+def test_codex_reports_only_actual_cli_rate_limit_without_reissuing_prompt(tmp_path):
+    fake = write_python_codex(tmp_path, r'''
+from datetime import datetime, timezone
+from pathlib import Path
+import sys, time
+sys.stderr.write(sys.stdin.read() + "\n")
+stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+prefix = stamp + '  WARN codex_core::responses_retry: retrying response stream turn_id=secret request=Sampling retries=1 max_retries=5 delay='
+print(prefix + '60s error_kind="retry_limit" http_status_code=503', file=sys.stderr, flush=True)
+print(prefix + '521.99992s error_kind="retry_limit" http_status_code=429', file=sys.stderr, flush=True)
+time.sleep(0.65)
+Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text("success")
+''')
+    from datetime import datetime, timezone
+    stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    echo = (stamp + '  WARN codex_core::responses_retry: retrying response stream '
+            'turn_id=not-a-real-request request=Sampling retries=1 max_retries=5 '
+            'delay=800s error_kind="retry_limit" http_status_code=429')
+    observed = []
+    start = time.time()
+    result = codex_exec.run_codex_prompt(echo, cwd=tmp_path, allow_edits=False, executable=fake,
+                                          on_rate_limit=observed.append)
+    assert result == "success"
+    deadline, = observed
+    assert start + 521 < deadline < time.time() + 523

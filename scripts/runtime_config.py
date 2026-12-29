@@ -14,6 +14,7 @@ DEFAULT_RUNTIME_CONFIG = {
     "compile_runtime": "claude",
     "lint_runtime": "claude",
     "codex_model": None,
+    "codex_flush_limit_per_10m": 0,
     # Project pin overrides stale binaries inherited from installed hooks/services.
     "codex_bin": None,
     "codex_isolate_config": False,
@@ -55,6 +56,16 @@ def get_task_runtime(task_name: str) -> str:
     if runtime not in VALID_RUNTIMES:
         raise ValueError(f"Unsupported runtime '{runtime}' for task '{task_name}'")
     return runtime
+
+
+def codex_flush_limit(config: dict) -> int:
+    """Optional local budget for automatic Codex flushes only."""
+    if config.get("flush_runtime") != "codex":
+        return 0
+    limit = config.get("codex_flush_limit_per_10m", 0)
+    if type(limit) is not int or not 0 <= limit <= 10_000:
+        raise ValueError("codex_flush_limit_per_10m must be an integer from 0 to 10000")
+    return limit
 
 
 def get_codex_model() -> str | None:

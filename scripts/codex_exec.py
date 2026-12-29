@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep, time as wall_time
 
@@ -33,7 +35,52 @@ class CodexExecutableError(RuntimeError):
     hint = "Codex CLI unavailable. Check codex_bin, MEMORY_CODEX_BIN and PATH."
 
 
-def _wait_with_deadline(process: subprocess.Popen[str], timeout: float) -> None:
+_RETRY_WARNING = re.compile(
+    r'^(?P<stamp>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+WARN\s+'
+    r'codex_core::responses_retry: retrying response stream '
+    r'turn_id=\S+ request=Sampling retries=\d+ max_retries=\d+ '
+    r'delay=(?P<seconds>\d{1,6}(?:\.\d+)?)s error_kind="retry_limit" http_status_code=429$'
+)
+
+
+def _retry_observer(path: Path, prompt: str, notify: Callable[[float], None]) -> Callable[[], None]:
+    """Observe the CLI's own retry window. Never relay stderr or drive retries from log text."""
+    last_size = 0
+    last_stamp = 0.0
+
+    def observe() -> None:
+        nonlocal last_size, last_stamp
+        try:
+            size = path.stat().st_size
+            if size == last_size:
+                return
+            last_size = size
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - STDERR_READ_LIMIT))
+                tail = stream.read(STDERR_READ_LIMIT).decode("utf-8", errors="replace")
+        except OSError:
+            return
+        for line in reversed(tail.splitlines()):
+            match = _RETRY_WARNING.fullmatch(line)
+            if not match or line in prompt:
+                continue
+            try:
+                stamp = datetime.fromisoformat(match["stamp"]).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+            now = wall_time()
+            retry_at = stamp + float(match["seconds"])
+            if last_stamp < stamp <= now < retry_at:
+                last_stamp = stamp
+                notify(retry_at)
+                return
+
+    return observe
+
+
+def _wait_with_deadline(
+    process: subprocess.Popen[str], timeout: float, observe: Callable[[], None] | None = None,
+) -> None:
     """Bound both elapsed awake time and wall time, including suspend/resume.
 
     Stdin is an anonymous file, not a pipe: partial writes cannot stall polling
@@ -50,6 +97,8 @@ def _wait_with_deadline(process: subprocess.Popen[str], timeout: float) -> None:
             process.wait(timeout=min(0.25, remaining))
             return
         except subprocess.TimeoutExpired:
+            if observe is not None:
+                observe()
             continue
 
 
@@ -205,6 +254,7 @@ def run_codex_prompt(
     timeout_seconds: float = 1200,
     executable: str | Path | None = None,
     output_schema: Path | None = None,
+    on_rate_limit: Callable[[float], None] | None = None,
 ) -> str:
     """Run Codex with a finite deadline, without persisting interactive settings."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -251,7 +301,11 @@ def run_codex_prompt(
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             ) as process:
                 try:
-                    _wait_with_deadline(process, timeout_seconds)
+                    if on_rate_limit is None:
+                        _wait_with_deadline(process, timeout_seconds)
+                    else:
+                        observe = _retry_observer(stderr_path, prompt, on_rate_limit)
+                        _wait_with_deadline(process, timeout_seconds, observe)
                 except subprocess.TimeoutExpired:
                     _terminate_process_group(process)
                     diagnostic = _error_diagnostic(stderr_path, prompt)

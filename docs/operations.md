@@ -146,6 +146,29 @@ Both respect retry cooldowns; their default limit is 100. A failed model call
 stops the batch. Canonical processing lives in `flush_service.process_jobs`;
 `flush.py` dispatches there for migrated stores.
 
+Each nonempty daily result is exported after its SQLite commit, outside
+the model lock and before that worker asks for more work. Export conflicts
+preserve external changes. Retry publication with `scripts/memory_export.py`
+without repeating the model call.
+
+Automatic hooks use `--background`. One drainer per store processes a
+bounded batch and checks for newly queued work again after releasing its
+slot. Additional hooks keep committing their contexts and checkpoints.
+
+For Codex, the optional integer `codex_flush_limit_per_10m` in
+`scripts/runtime-config.json` sets a local rolling budget. The default 0
+disables pacing. A value of 5 waits until the oldest of the last five
+successful flushes is ten minutes old. All recorded flush completions
+count, including no-memory results and manual calls. Only automatic Codex
+drains wait. Waits hold no job lease or model lock. This budget is local
+to one store and does not predict the account's actual provider quota.
+
+`health.py --json` reports `background_flush_after` for local pacing and
+`flush_rate_limit` for an active CLI HTTP 429 wait. Both use Unix seconds.
+The CLI owns retries within the existing deadline. Recognition of its
+structured warning is best effort. Only a job ID, attempt and retry time
+are retained for the notice. A retry in progress does not mark the job failed.
+
 With `flush_runtime=codex`, SQLite workers require a Codex CLI supporting
 `exec --output-schema`. They request a JSON entry and render its sections
 locally before validation and redaction. Only `{"entry":"FLUSH_OK"}` skips

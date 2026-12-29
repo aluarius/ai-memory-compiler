@@ -192,11 +192,22 @@ def capture_transcript(store: MemoryStore, path: Path, metadata: dict, *,
     raise StoreConflict("Concurrent capture did not settle; transcript remains available for retry")
 
 
+def background_slot(store: MemoryStore):
+    """One automatic drainer per store, independent of manual model calls."""
+    from capture_spool import try_file_lock
+    return try_file_lock(store.root / "scripts/.locks/flush-background.lock")
+
+
 def spawn_worker(store: MemoryStore, job_ids: list[str]) -> bool:
     """Launch a bounded drain after durable capture; launch failure loses no data."""
     if not job_ids:
         return True
-    command = [sys.executable, str(store.root / "scripts" / "flush.py"), "--drain",
+    # The owner checks for new durable jobs after releasing its slot. Probe
+    # without waiting and never hold this lock across the child launch.
+    with background_slot(store) as available:
+        if not available:
+            return True
+    command = [sys.executable, str(store.root / "scripts" / "flush.py"), "--background",
                "--limit", str(len(job_ids) + 2)]
     kwargs: dict = {"cwd": str(store.root), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform == "win32":

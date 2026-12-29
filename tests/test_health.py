@@ -422,3 +422,36 @@ def test_capture_health_handles_legacy_and_broken_markers(monkeypatch, tmp_path)
     assert "private-" not in health.format_report(report) + json.dumps(report.capture_failures)
     assert "capture_hook_failed:ValueError" in health.format_report(report)
     assert "unreadable" in health.format_report(report)
+
+
+def test_rate_limit_health_visible_only_for_current_lease(monkeypatch, tmp_path):
+    import time
+    store = _canonical_health(monkeypatch, tmp_path)
+    export_memory(store)
+    job_id = store.enqueue("private-text", {}, identity="example")
+    job = store.claim_job(job_id)
+    until = time.time() + 522
+    store.set_state("flush_rate_limit", {"job_id": job_id, "attempt": job["attempts"],
+                                        "retry_at": until})
+    report = health.collect_health()
+    assert report.flush_rate_limit["retry_at"] == until
+    assert "HTTP 429" in health.format_report(report)
+    assert "private-text" not in health.format_report(report)
+    assert report.status == "ok"
+    store.complete_job(job_id, job["lease_token"], "", "daily/2026-12-29.md")
+    assert health.collect_health().flush_rate_limit is None
+
+
+def test_local_backpressure_is_distinct_from_provider_retry(monkeypatch, tmp_path):
+    store = _canonical_health(monkeypatch, tmp_path)
+    export_memory(store)
+    monkeypatch.setattr(health, "load_runtime_config",
+                        lambda: {"flush_runtime": "codex", "codex_flush_limit_per_10m": 1})
+    monkeypatch.setattr(health, "resolve_codex_executable", lambda: "codex")
+    store.event("flush_complete", "previous")
+    store.enqueue("private", {}, identity="next")
+    report = health.collect_health()
+    assert report.background_flush_after
+    assert report.flush_rate_limit is None
+    assert "Local Codex flush budget" in health.format_report(report)
+    assert report.status == "ok"
