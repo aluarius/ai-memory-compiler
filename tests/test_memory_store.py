@@ -264,3 +264,30 @@ def test_namespaced_state_updates_do_not_lose_concurrent_writes(store: MemorySto
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(increment, range(30)))
     assert store.get_state("usage")["count"] == 30
+
+
+def test_exact_project_retrieval(store, monkeypatch):
+    import mcp_server
+
+    monkeypatch.setattr(mcp_server, "ROOT_DIR", store.root)
+    store.commit_articles([article("topic"), {**article("private"), "projects": ["/work/example"]}])
+    topic = store.read_article("concepts/topic")
+    private = store.read_article("concepts/private")
+    result = mcp_server.get_project_context("example", "Durable", [private["id"]])
+    assert result["pinned"] == []
+    assert [row["id"] for row in result["suggested"]] == [topic["id"]]
+    assert set(result["suggested"][0]) == {"id", "path", "title", "summary", "revision", "updated"}
+    pinned = mcp_server.get_project_context("example", "Durable", [topic["id"]])
+    assert pinned["suggested"] == []
+    assert pinned["pinned"] == result["suggested"]
+    assert mcp_server.get_project_article("example", private["id"]) == {"article": None}
+    assert mcp_server.get_project_article("example", topic["id"])["article"]["body"] == topic["body"]
+    with pytest.raises(ValueError):
+        mcp_server.get_project_context("", "topic")
+    with pytest.raises(ValueError):
+        mcp_server.get_project_context("example", "x" * 241)
+    with pytest.raises(ValueError):
+        mcp_server.get_project_context("example", "topic", ["id"] * 21)
+    store.commit_articles([{**article("topic"), "projects": ["other"]}])
+    assert mcp_server.get_project_context("example", "topic", [topic["id"]])["pinned"] == []
+    assert mcp_server.get_project_article("example", topic["id"]) == {"article": None}

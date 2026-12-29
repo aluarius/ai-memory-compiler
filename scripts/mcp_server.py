@@ -74,6 +74,40 @@ def _list_articles() -> list[Path]:
     return articles
 
 
+def _exact_project_articles(project: str) -> list[dict]:
+    store = kb_db.canonical_store(ROOT_DIR)
+    if store is None or not project.strip():
+        raise ValueError("An exact project and a canonical store are required")
+    return [row for row in store.list_articles() if project in row["projects"]]
+
+
+def _article_reference(row: dict) -> dict:
+    return {key: row[key] for key in ("id", "path", "title", "summary", "revision", "updated")}
+
+
+@mcp.tool()
+def get_project_context(project: str, query: str, pinned: list[str] | None = None) -> dict[str, list[dict]]:
+    """Return exact-project references and BM25 suggestions without bodies or snippets."""
+    if len(query) > 240 or len(pinned or []) > 20:
+        raise ValueError("Expected up to 240 characters and 20 pinned article IDs")
+    records = _exact_project_articles(project)
+    ids = set(pinned or [])
+    linked = [_article_reference(row) for row in records if row["id"] in ids]
+    candidates = [row for row in records if row["id"] not in ids]
+    matches = kb_db.search_records(query, candidates, limit=3) if query.strip() else []
+    return {"pinned": linked, "suggested": [_article_reference(row) for row in matches]}
+
+
+@mcp.tool()
+def get_project_article(project: str, article_id: str) -> dict[str, dict | None]:
+    """Read one canonical article by stable ID within an exact project scope."""
+    for row in _exact_project_articles(project):
+        if row["id"] == article_id:
+            _record_article_read(row["path"])
+            return {"article": {**_article_reference(row), "body": row["body"]}}
+    return {"article": None}
+
+
 @mcp.tool()
 def list_articles(project: str | None = None) -> str:
     """List all knowledge base articles with summaries from the index."""

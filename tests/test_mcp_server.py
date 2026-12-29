@@ -127,3 +127,11 @@ def test_search_daily_logs_includes_archive(tmp_path, monkeypatch):
     result = mcp_server.search_daily_logs("восстановления", last_n_days=0)
     assert "2026-04-01.md" in result
     assert "sqlite backup" in result
+
+
+def test_project_mcp_tools_declare_structured_output():
+    import asyncio
+
+    tools = {tool.name: tool for tool in asyncio.run(mcp_server.mcp.list_tools())}
+    for name in ("get_project_context", "get_project_article"):
+        assert tools[name].outputSchema["type"] == "object"

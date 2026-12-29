@@ -266,6 +266,27 @@ class MemoryStore:
         with self.transaction() as conn:
             return self._append_source(conn, path, text, event_key)
 
+    def record_tracker_source(
+        self, event_key: str, fingerprint: str, path: str, text: str, *, lookup_only: bool = False,
+    ) -> dict | None:
+        """Commit a daily entry with its receipt, or fence a withdrawn event on a missing probe."""
+        namespace = f"tracker-receipt:{event_key}"
+        with self.transaction() as conn:
+            receipt = self._get(conn, namespace)
+            if receipt is not None:
+                if receipt["fingerprint"] != fingerprint or receipt["path"] != path:
+                    raise StoreConflict("Conflicting tracker event")
+                return None if receipt.get("withdrawn") else receipt
+            if lookup_only:
+                # A sender with an expired lease could still be waiting to acquire this lock.
+                self._set(conn, namespace, {"fingerprint": fingerprint, "path": path, "withdrawn": True})
+                return None
+            if not self._append_source(conn, path, text, event_key):
+                raise StoreConflict("Source event exists without a tracker receipt")
+            receipt = {"eventKey": event_key, "fingerprint": fingerprint, "path": path}
+            self._set(conn, namespace, receipt)
+            return receipt
+
     def commit_articles(
         self, changes: list[dict], *, source_updates: dict[str, dict] | None = None,
         expected_generation: int | None = None, build_entry: str | None = None,
