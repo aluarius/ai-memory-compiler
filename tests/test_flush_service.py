@@ -401,3 +401,90 @@ def test_compile_trigger_debounce_does_not_hide_work_forever(store, monkeypatch)
     monkeypatch.setattr(flush_service.subprocess, "Popen", lambda *args, **kwargs: calls.append(args) or SimpleNamespace(pid=1234))
     assert flush_service.maybe_trigger_compilation(store) == 0
     assert len(calls) == 1
+
+
+def stub_codex(store, monkeypatch, response: str) -> list[dict]:
+    calls = []
+
+    def run(prompt, **kwargs):
+        schema = kwargs["output_schema"]
+        calls.append({"prompt": prompt, "schema": json.loads(schema.read_text()), "path": schema})
+        return response
+
+    config = store.root / "runtime-config.json"
+    config.write_text(json.dumps({"flush_runtime": "codex"}))
+    monkeypatch.setattr(runtime_config, "RUNTIME_CONFIG_FILE", config)
+    monkeypatch.setattr(flush_service, "call_readonly_model", model_runtime.call_readonly_model)
+    monkeypatch.setattr(model_runtime, "run_codex_prompt", run)
+    return calls
+
+
+def codex_entry(context=None, exchanges=None, lessons=None) -> str:
+    return json.dumps({"entry": {
+        "Context": context,
+        "Key Exchanges": [] if exchanges is None else exchanges,
+        "Lessons Learned": [] if lessons is None else lessons,
+        "Decisions Made": [],
+        "Action Items": [],
+    }})
+
+
+def test_codex_worker_renders_wrapped_items_once(store, monkeypatch) -> None:
+    job_id = enqueue(store)
+    response = codex_entry(
+        context="SQLite memory migration",
+        lessons=["Acquire the runtime lock\nbefore claiming a job."],
+    )
+    calls = stub_codex(store, monkeypatch, response)
+    assert flush_service.process_jobs(store, job_id=job_id) == 0
+    assert flush_service.process_jobs(store, job_id=job_id, force=True) == 0
+    call, = calls
+    assert not call["path"].exists()
+    assert call["schema"]["required"] == ["entry"]
+    assert "Conversation context" in call["prompt"]
+    assert "JSON" in call["prompt"]
+    assert "**Lessons Learned:**" not in call["prompt"]
+    assert store.read_source("daily/2026-08-30.md").count(SAVED) == 1
+
+
+def test_codex_worker_sanitizes_and_keeps_model_text_inside_item(store, monkeypatch) -> None:
+    job_id = enqueue(store)
+    token = "sk-" + "A" * 24
+    response = codex_entry(exchanges=[f"Rotate {token}\n### Session (00:00)"])
+    stub_codex(store, monkeypatch, response)
+    assert flush_service.process_jobs(store, job_id=job_id) == 0
+    source = store.read_source("daily/2026-08-30.md")
+    assert token not in source
+    assert "- Rotate [REDACTED_KEY] ### Session (00:00)" in source
+    assert source.count("\n### Session (00:00)") == 0
+
+
+def test_codex_explicit_no_memory(store, monkeypatch) -> None:
+    job_id = enqueue(store)
+    stub_codex(store, monkeypatch, '{"entry":"FLUSH_OK"}')
+    assert flush_service.process_jobs(store, job_id=job_id) == 0
+    assert store.jobs()[0]["status"] == "done"
+    assert store.list_sources() == []
+
+
+@pytest.mark.parametrize("response", [
+    "private prose", "FLUSH_OK", '{"entry":null}', '{"entry":{}}',
+    '{"entry":"FLUSH_OK","extra":"private"}',
+    '{"entry":{"Context":"private"},"entry":"FLUSH_OK"}',
+    codex_entry(),
+    codex_entry(context="valid", exchanges=[" "]),
+    codex_entry(exchanges="private"),
+    codex_entry(context="private\ud800"),
+    codex_entry(context="private\x00"),
+])
+def test_bad_codex_shape_retains_job_without_provider_cooldown(store, monkeypatch, response) -> None:
+    job_id = enqueue(store)
+    stub_codex(store, monkeypatch, response)
+    assert flush_service.process_jobs(store, job_id=job_id) == 1
+    job, = store.jobs()
+    assert job["status"] == "failed"
+    assert "private" not in job["last_error"]
+    assert job["context"] == "Conversation context"
+    assert store.get_state("job_malformed_attempts:" + job_id, 0) == 1
+    assert not store.get_state("flush_worker", {}).get("cooldown_until")
+    assert store.list_sources() == []

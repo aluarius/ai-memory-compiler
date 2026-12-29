@@ -133,6 +133,12 @@ Both respect retry cooldowns; their default limit is 100. A failed model call
 stops the batch. Canonical processing lives in `flush_service.process_jobs`;
 `flush.py` dispatches there for migrated stores.
 
+With `flush_runtime=codex`, SQLite workers require a Codex CLI supporting
+`exec --output-schema`. They request a JSON entry and render its sections
+locally before validation and redaction. Only `{"entry":"FLUSH_OK"}` skips
+the daily entry. Invalid or empty results count as malformed responses.
+Claude and legacy workers keep their existing Markdown format.
+
 Provider and environment failures retain the context and apply a six-hour
 cooldown, including a worker-wide pause after runtime failure. They do not
 automatically quarantine jobs. Repeated structurally invalid extraction can

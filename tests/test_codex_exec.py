@@ -452,3 +452,19 @@ def test_explicit_executable_has_priority_over_a_broken_project_pin(tmp_path):
     runtime_config.RUNTIME_CONFIG_FILE.write_text('{"codex_bin": "missing"}')
 
     assert codex_exec.resolve_codex_executable(executable) == str(executable.resolve())
+
+
+def test_output_schema_is_opt_in_and_keeps_stdin(tmp_path) -> None:
+    fake = write_python_codex(tmp_path, """
+import json, sys
+from pathlib import Path
+assert sys.argv[-1] == "-"
+assert sys.stdin.read() == "test"
+Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(json.dumps(sys.argv))
+""")
+    schema = tmp_path / "output schema.json"
+    schema.write_text('{"type":"object"}')
+    options = dict(cwd=tmp_path, allow_edits=False, executable=fake)
+    args = json.loads(codex_exec.run_codex_prompt("test", output_schema=schema, **options))
+    assert args[args.index("--output-schema") + 1] == str(schema)
+    assert "--output-schema" not in json.loads(codex_exec.run_codex_prompt("test", **options))

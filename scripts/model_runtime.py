@@ -21,16 +21,18 @@ class ModelResult:
 
 async def call_readonly_model(
     prompt: str, *, cwd: Path, task: str, timeout_seconds: float = 1200,
+    runtime: str | None = None, codex_output_schema: Path | None = None,
 ) -> ModelResult:
     """Return the successful final response; callers own runtime serialization."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be a positive finite number")
-    runtime = get_task_runtime(task)
+    if runtime is None:
+        runtime = get_task_runtime(task)
     model = get_codex_model() if runtime == "codex" else get_claude_model()
     if runtime == "codex":
         text = await asyncio.to_thread(
             run_codex_prompt, prompt, cwd=cwd, allow_edits=False,
-            model=model, timeout_seconds=timeout_seconds,
+            model=model, timeout_seconds=timeout_seconds, output_schema=codex_output_schema,
         )
         return ModelResult(text=text, runtime=runtime, model=model)
 

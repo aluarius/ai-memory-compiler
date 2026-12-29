@@ -63,6 +63,7 @@ def build_codex_command(
     executable: str = "codex",
     isolate_config: bool = False,
     reasoning_effort: str | None = None,
+    output_schema: Path | None = None,
 ) -> list[str]:
     cmd = [
         executable,
@@ -90,6 +91,8 @@ def build_codex_command(
     if reasoning_effort:
         cmd.extend(["-c", f"model_reasoning_effort={json.dumps(reasoning_effort)}"])
 
+    if output_schema is not None:
+        cmd.extend(["--output-schema", str(output_schema)])
     cmd.append("-")
     return cmd
 
@@ -201,6 +204,7 @@ def run_codex_prompt(
     model: str | None = None,
     timeout_seconds: float = 1200,
     executable: str | Path | None = None,
+    output_schema: Path | None = None,
 ) -> str:
     """Run Codex with a finite deadline, without persisting interactive settings."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -221,6 +225,7 @@ def run_codex_prompt(
             executable=executable,
             isolate_config=isolated,
             reasoning_effort=effort,
+            output_schema=output_schema,
         )
         if sys.platform == "darwin" and CAFFEINATE.is_file():
             # Scoped to this process group; never changes global power settings
