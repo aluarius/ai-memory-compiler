@@ -133,5 +133,5 @@ def test_project_mcp_tools_declare_structured_output():
     import asyncio
 
     tools = {tool.name: tool for tool in asyncio.run(mcp_server.mcp.list_tools())}
-    for name in ("get_project_context", "get_project_article"):
+    for name in ("get_project_context", "get_project_article", "get_tracker_revisions", "get_article_tracker_events"):
         assert tools[name].outputSchema["type"] == "object"

@@ -109,6 +109,29 @@ def get_project_article(project: str, article_id: str) -> dict[str, dict | None]
 
 
 @mcp.tool()
+def get_tracker_revisions(project: str, project_id: int, receipts: dict[str, str],
+                          article_id: str | None = None) -> dict[str, list[dict] | dict | None]:
+    """Resolve event keys and receipt fingerprints to exact revisions, or read one linked body."""
+    store = kb_db.canonical_store(ROOT_DIR)
+    if store is None:
+        raise ValueError("A canonical store is required")
+    result = store.tracker_results(project, project_id, receipts, article_id)
+    if result.get("article"):
+        _record_article_read(result["article"]["path"])
+    return result
+
+
+@mcp.tool()
+def get_article_tracker_events(project: str, project_id: int, article_id: str,
+                               revision: int) -> dict[str, list[dict]]:
+    """List contributing tracker events for an exact in-scope revision."""
+    store = kb_db.canonical_store(ROOT_DIR)
+    if store is None:
+        raise ValueError("A canonical store is required")
+    return {"events": store.article_events(project, project_id, article_id, revision)}
+
+
+@mcp.tool()
 def list_articles(project: str | None = None) -> str:
     """List all knowledge base articles with summaries from the index."""
     if kb_db.canonical_store(ROOT_DIR) is not None:

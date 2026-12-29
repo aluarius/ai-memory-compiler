@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import tracker_links
 from article_schema import StoreValidationError, article_path, parse_article, source_path
 
 SCHEMA_VERSION = 1
@@ -267,7 +268,8 @@ class MemoryStore:
             return self._append_source(conn, path, text, event_key)
 
     def record_tracker_source(
-        self, event_key: str, fingerprint: str, path: str, text: str, *, lookup_only: bool = False,
+        self, event_key: str, fingerprint: str, path: str, text: str, *,
+        project_id: int, scope: str, lookup_only: bool = False,
     ) -> dict | None:
         """Commit a daily entry with its receipt, or fence a withdrawn event on a missing probe."""
         namespace = f"tracker-receipt:{event_key}"
@@ -283,14 +285,41 @@ class MemoryStore:
                 return None
             if not self._append_source(conn, path, text, event_key):
                 raise StoreConflict("Source event exists without a tracker receipt")
+            tracker_links.register(
+                conn, event_key, fingerprint, path, len(text.encode("utf-8")), project_id, scope,
+            )
             receipt = {"eventKey": event_key, "fingerprint": fingerprint, "path": path}
             self._set(conn, namespace, receipt)
             return receipt
+
+    def tracker_batch(self, path: str, start: int, end: int, limit: int) -> tracker_links.Batch:
+        try:
+            with self.connect(readonly=True) as conn:
+                return tracker_links.batch(conn, path, start, end, limit)
+        except tracker_links.IncompleteEntry as exc:
+            self.tracker_failure(exc.entry)
+            raise
+
+    def tracker_failure(self, batch: tracker_links.Batch) -> None:
+        if batch.scopes:
+            with self.transaction() as conn:
+                tracker_links.mark(conn, batch, "error")
+
+    def tracker_results(self, scope: str, project_id: int, receipts: dict[str, str],
+                        article_id: str | None = None) -> dict:
+        with self.connect(readonly=True) as conn:
+            conn.execute("BEGIN")
+            return tracker_links.lookup(conn, scope, project_id, receipts, article_id)
+
+    def article_events(self, scope: str, project_id: int, article_id: str, revision: int) -> list[dict]:
+        with self.connect(readonly=True) as conn:
+            return tracker_links.origins(conn, scope, project_id, article_id, revision)
 
     def commit_articles(
         self, changes: list[dict], *, source_updates: dict[str, dict] | None = None,
         expected_generation: int | None = None, build_entry: str | None = None,
         deletions: Sequence[str] = (),
+        tracker: tuple[tracker_links.Batch, dict[str, set[str]]] | None = None,
     ) -> int:
         parsed = [parse_article(change) for change in changes]
         paths = [item["path"] for item in parsed]
@@ -313,6 +342,7 @@ class MemoryStore:
                 missing_sources = (set(item["sources"]) | set(item["source_links"])) - sources
                 if missing_links or missing_sources:
                     raise StoreValidationError(f"{item['path']}: missing references {sorted(missing_links | missing_sources)}")
+            written = {}
             for item in parsed:
                 old = current.get(item["path"])
                 projects = json.dumps(item["projects"], ensure_ascii=False)
@@ -326,9 +356,10 @@ class MemoryStore:
                     revision=excluded.revision, sources_json=excluded.sources_json, projects_json=excluded.projects_json""",
                     (article_id, item["path"], item["title"], item["summary"], item["body"], content_hash(item["body"]),
                      item["created"], item["updated"], revision, json.dumps(item["sources"]), projects))
-                conn.execute("""INSERT INTO revisions
+                cursor = conn.execute("""INSERT INTO revisions
                     (article_id,path,revision,body,summary,projects_json,created) VALUES (?,?,?,?,?,?,?)""",
                     (article_id, item["path"], revision, item["body"], item["summary"], projects, timestamp()))
+                written[item["path"]] = cursor.lastrowid
             for path in removed:
                 old = current[path]
                 conn.execute("""INSERT INTO revisions
@@ -353,6 +384,12 @@ class MemoryStore:
                 pipeline = self._get(conn, "pipeline", {})
                 pipeline.setdefault("ingested", {}).update(source_updates)
                 self._set(conn, "pipeline", pipeline)
+            if tracker:
+                selected, mappings = tracker
+                checkpoint = (source_updates or {}).get(Path(selected.path).name)
+                if not checkpoint or checkpoint["size"] != selected.end:
+                    raise StoreValidationError("Missing tracker batch checkpoint")
+                tracker_links.finish(conn, selected, mappings, written)
             if build_entry:
                 old_log = self._get(conn, "build_log", "")
                 self._set(conn, "build_log", old_log + build_entry)

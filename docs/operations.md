@@ -249,6 +249,16 @@ the request. Confirm a fresh completed pass, agent exit code `0`, and
 Keep the crash report and recovery contexts; this procedure does not repair or
 roll back canonical data.
 
+### Tracker events and article history
+
+The first tracker import creates the additive SQLite tables `tracker_entries` and `tracker_links` in the same transaction as the source entry and its receipt. A registered event has a stable key, digest, project ID, exact scope and UTF-8 byte interval. Older entries without a registered interval have no inferred attribution.
+
+A compile batch must contain each selected event in full. If the byte budget cannot hold a single entry, increase the batch size and retry. The compiler supplies the eligible event keys and project scopes in the model instructions. An article change can include `tracker_events`, an array of the exact keys it used. Explicitly list unused keys in the top-level `unlinked_events` array. Use the usual `no_changes_reason` when nothing changes.
+
+The same key can contribute to multiple articles. Multiple keys can contribute to one revision. A missing, conflicting, out-of-batch or out-of-project attribution fails the batch. Links require a new revision. Their transaction includes the article, build record and byte checkpoint. A retry can recover a failed batch. Reprocessing an old source does not reassign existing links.
+
+The read-only MCP tool `get_tracker_revisions` accepts the project scope, numeric project ID and a map of up to eight event keys to receipt fingerprints. With one receipt and an article ID it reads the historical body. To trace a revision back to its contributing issues, call `get_article_tracker_events` with `project`, `project_id`, `article_id` and `revision`. Both reads check the historical and current scope of the stable article ID. Recreating a path does not restore access to the previous article.
+
 ## Markdown export and Obsidian
 
 ```bash

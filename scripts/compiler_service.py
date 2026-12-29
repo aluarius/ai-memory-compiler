@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import tracker_links
 from article_schema import StoreValidationError, article_path, parse_article, source_path
 from locking import file_lock
 from memory_store import MemoryStore, timestamp
@@ -93,16 +94,25 @@ def parse_changes(
     required_source: str | None = None,
 ) -> tuple[list[dict], list[str], str]:
     """Reject malformed, ambiguous, empty, or unsupported model changes."""
+    return _validate_changes(_decode(response), allow_deletions, existing_articles, required_source)
+
+
+def _decode(response: str) -> dict:
     try:
         value = json.loads(response, object_pairs_hook=_unique_object)
     except (json.JSONDecodeError, TypeError):
         raise StoreValidationError("Model output is not a complete JSON change set") from None
-    permitted = {"articles", "no_changes_reason"} | ({"deletions"} if allow_deletions else set())
-    if not isinstance(value, dict) or set(value) - permitted:
-        raise StoreValidationError("Model output has unsupported change-set fields")
-    changes = value.get("articles")
-    if not isinstance(changes, list):
+    if not isinstance(value, dict) or not isinstance(value.get("articles"), list):
         raise StoreValidationError("Model output must contain an articles list")
+    return value
+
+
+def _validate_changes(value: dict, allow_deletions: bool, existing_articles: Sequence[dict],
+                      required_source: str | None) -> tuple[list[dict], list[str], str]:
+    permitted = {"articles", "no_changes_reason"} | ({"deletions"} if allow_deletions else set())
+    if set(value) - permitted:
+        raise StoreValidationError("Model output has unsupported change-set fields")
+    changes = value["articles"]
     deletions = value.get("deletions", [])
     if not isinstance(deletions, list) or any(not isinstance(path, str) for path in deletions):
         raise StoreValidationError("Model deletions must be a list of article paths")
@@ -257,29 +267,38 @@ async def compile_source(
     if boundary > len(chunk) // 2 and start + len(chunk.encode("utf-8")) < limit:
         chunk = chunk[:boundary + 2]
     end = start + len(chunk.encode("utf-8"))
-    result = await _propose(
-        store, snapshot,
-        f"Compile {path}. The file contains ONLY source bytes {start}:{end}; "
-        f"earlier bytes are already compiled. Extract durable knowledge and cite {path}. "
-        "Preserve session/project distinctions and don't invent missing context. "
-        "Read this complete source batch before proposing articles. Deletions are forbidden.",
-        task="compile", source=(path, chunk),
-    )
-    changes, _, reason = parse_changes(
-        result.text, existing_articles=snapshot["articles"], required_source=path,
-    )
-    checkpoint = {
-        "hash": hashlib.sha256(data[:end]).hexdigest(), "size": end,
-        "compiled_at": timestamp(), "cost_usd": result.cost_usd,
-        "processor_runtime": result.runtime, "model": result.model,
-    }
-    generation = store.commit_articles(
-        changes, expected_generation=snapshot["generation"],
-        source_updates={Path(path).name: checkpoint},
-        build_entry=f"\n## [{timestamp()}] compile | {path}\n"
-                    f"- Source bytes: {start}:{end}\n- Articles changed: {len(changes)}\n"
-                    + (f"- No changes: {reason}\n" if not changes else ""),
-    )
+    selected = store.tracker_batch(path, start, end, min(start + max_batch_bytes, limit))
+    end = selected.end
+    chunk = data[start:end].decode("utf-8")
+    try:
+        result = await _propose(
+            store, snapshot,
+            f"Compile {path}. The file contains ONLY source bytes {start}:{end}; "
+            f"earlier bytes are already compiled. Extract durable knowledge and cite {path}. "
+            "Preserve session/project distinctions and don't invent missing context. "
+            "Read this complete source batch before proposing articles. Deletions are forbidden."
+            + selected.instructions(),
+            task="compile", source=(path, chunk),
+        )
+        proposal = _decode(result.text)
+        mappings = tracker_links.extract(proposal, selected) if selected.scopes else {}
+        changes, _, reason = _validate_changes(proposal, False, snapshot["articles"], path)
+        checkpoint = {
+            "hash": hashlib.sha256(data[:end]).hexdigest(), "size": end,
+            "compiled_at": timestamp(), "cost_usd": result.cost_usd,
+            "processor_runtime": result.runtime, "model": result.model,
+        }
+        generation = store.commit_articles(
+            changes, expected_generation=snapshot["generation"],
+            source_updates={Path(path).name: checkpoint},
+            tracker=(selected, mappings) if selected.scopes else None,
+            build_entry=f"\n## [{timestamp()}] compile | {path}\n"
+                        f"- Source bytes: {start}:{end}\n- Articles changed: {len(changes)}\n"
+                        + (f"- No changes: {reason}\n" if not changes else ""),
+        )
+    except Exception:
+        store.tracker_failure(selected)
+        raise
     return {"changed": len(changes), "generation": generation, "cost_usd": result.cost_usd,
             "processed_bytes": end, "remaining_bytes": len(data) - end,
             "export_error": export_committed(store)}

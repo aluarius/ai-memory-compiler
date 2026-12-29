@@ -141,5 +141,11 @@ def import_outcome(
             lines.append(f"> {name}: {value}")
         lines.extend(evidence)
     return store.record_tracker_source(
-        key, fingerprint, source, "\n".join(lines) + "\n\n", lookup_only=lookup_only
+        key,
+        fingerprint,
+        source,
+        "\n".join(lines) + "\n\n",
+        project_id=project_id,
+        scope=scope,
+        lookup_only=lookup_only,
     )
