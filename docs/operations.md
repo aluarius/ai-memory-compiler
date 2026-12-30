@@ -353,6 +353,21 @@ transcript. Unconfirmed historical ranges are conservatively recaptured and
 labelled `legacy_unverified`; this can introduce one-time duplicate summaries
 but does not silently discard sessions based on an unproven checkpoint.
 
+## Memory audits
+
+For checks, use `MemoryStore(root, readonly=True)`. Keep full snapshots in
+memory only. Save a short report with the affected IDs, counts and checks.
+Do not create SQLite copies or JSON dumps for checks or individual edits.
+
+If a repair requires a rollback point beyond a transaction, use
+`MemoryStore.backup` once at `reports/backups/audit-rollback.sqlite`.
+If that path is occupied, preserve it and resolve the previous repair
+before starting another repair that needs a backup. Never use a second name.
+After verifying the repair and database integrity, remove only the temporary
+copy created by this repair. On failure or interruption, keep it and report
+the path when possible. Leave user backups, migration archives and recovery
+contexts untouched.
+
 ## Backup and restore
 
 Use `MemoryStore.backup(destination)`, which calls SQLite's online backup API.
@@ -360,7 +375,7 @@ It builds the complete snapshot privately and publishes the destination
 exclusively. An existing file or symlink, including one created during the
 backup, is never overwritten. An interrupted backup does not publish a partial
 destination.
-Choose a new destination; the method refuses to overwrite an existing file.
+Choose a new destination for each explicitly requested permanent backup.
 The backup is a standalone rollback-journal snapshot, safe to move and open
 read-only without WAL companions. Migration enables WAL after publishing the
 snapshot at its final path; restore tooling must do the same before restarting
