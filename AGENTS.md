@@ -4,6 +4,15 @@ This repository compiles AI conversations into durable, searchable knowledge.
 After migration, `scripts/memory.sqlite` is the source of truth. Markdown is
 an optional, reproducible export, not the write interface.
 
+## Memory audits
+
+Run routine audits read-only. Never save a database copy or a full JSON dump
+in an audit folder. Compare counts, IDs, revisions and hashes in memory.
+Use transactions for routine link and summary fixes. Skip per-step backups.
+If a risky repair needs a rollback copy, use only
+`reports/backups/audit-rollback.sqlite` for the whole repair. Follow the
+[audit cleanup rules](docs/operations.md#memory-audits) before finishing.
+
 ## Storage and ownership
 
 | Data | Authority | Derived view |
